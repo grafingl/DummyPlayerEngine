@@ -8,20 +8,25 @@
 //   - GTA III 1.0
 //
 // DummyPlayerEngine.ini рядом с .asi: [III], [VC] или [SA].
+//   Enabled=1  0 = мод в этой игре ничего не меняет, как без мода. ReloadKey при этом
+//               работает: мод можно включить обратно прямо в игре.
 //   Cars=1    машины (в SA также монстр-траки)
 //   Bikes=1   мотоциклы (SA, VC)
 //   Quads=1   квадроциклы (только SA)
 // 1 = звук как у NPC, 0 = обычный звук игрока. Без файла всё включено.
+//   ExceptionVehicles=  номера моделей, для которых Cars, Bikes и Quads работают наоборот:
+//               при 1 у них обычный звук игрока, при 0 звук NPC. Пусто = исключений нет.
 //   Volume=100  громкость NPC-звука двигателя игрока в процентах.
 //               100 = как у NPC. В III и VC итог ограничен максимумом игры (127).
 //   WorldVolume=100  громкость остальных звуков мира, пока игрок в транспорте, в процентах
 //               100 = без изменений, 0 = тишина.
 //   В San Andreas проценты переводятся в дБ.
 //   Если строки нет, значение 100, то есть как в игре.
-//   AltMuscleSound=1  только VC, альтернативный звук маслкаров: машинам из списка
+//   AltMuscleSound=1  только III и VC, альтернативный звук маслкаров: машинам из списка
 //               AltMuscleSoundCars (номера моделей) под газом ставится звук разгона
 //               из двигателя игрока, зацикленный, с высотой по скорости и передаче,
-//               как у NPC. Без строки AltMuscleSound выключено.
+//               как у NPC. Без строки AltMuscleSound включено.
+//               Если звуки игры заменены, петля в записи разгона ищется автоматически.
 //   ReloadKey=F7  клавиша, по которой ini перечитывается прямо в игре (F1..F12, буква,
 //               цифра или их код клавиши Windows, например 118 или 0x76 = F7).
 //               0 = выключено. Клавиша читается из состояния клавиатуры игры, как
@@ -58,10 +63,11 @@
 //       if (playerVeh == veh && veh->m_modelIndex != MI_CADDY) {
 //           ProcessPlayersVehicleEngine(params, veh); return;
 //       }
-//   Если включено всё, условный переход "это гольф-кар?" (je, 0x5F218A) заменяется
-//   на безусловный, и машина игрока всегда идёт по ветке NPC. Если включено не всё,
-//   проверка гольф-кара (0x5F2181..0x5F218B) заменяется переходом на заглушку,
-//   которая дополнительно смотрит тип транспорта (cVehicleParams::m_VehicleType).
+//   Если включено всё и ExceptionVehicles пуст, условный переход "это гольф-кар?"
+//   (je, 0x5F218A) заменяется на безусловный, и машина игрока всегда идёт по ветке NPC.
+//   Иначе проверка гольф-кара (0x5F2181..0x5F218B) заменяется переходом на заглушку,
+//   которая дополнительно смотрит тип транспорта (cVehicleParams::m_VehicleType) и
+//   номер модели (ExceptionVehicles).
 //   Состояние FPU-стека в обеих ветках одинаковое (проверено по дизассемблеру
 //   gta-vc.exe 1.0). Перед патчем мод сверяет байты вокруг этого места.
 //
@@ -69,7 +75,9 @@
 //   В cAudioManager::ProcessVehicleEngine есть ветка
 //       if (FindPlayerVehicle() == veh) { ProcessPlayersVehicleEngine(params, automobile); return; }
 //   Условный переход "не машина игрока" (jne, 0x56A6BF) заменяется на безусловный.
-//   Мотоциклов в GTA III нет, поэтому учитывается только Cars.
+//   Если задан ExceptionVehicles (или ReloadKey), вместо этого ставится заглушка,
+//   которая смотрит ещё и номер модели. Мотоциклов в GTA III нет, поэтому учитывается
+//   только Cars.
 //   Перед патчем мод сверяет байты вокруг этого места.
 //
 // Громкость (GTA III и VC):
@@ -191,6 +199,7 @@ static bool WriteJmp(uintptr_t from, uintptr_t to, size_t size) {
 
 // ---------- Настройки ----------
 
+static bool g_enabled = true; // Enabled=0: мод в этой игре ничего не меняет
 static bool g_cars  = true;
 static bool g_bikes = true;
 static bool g_quads = true;
@@ -205,13 +214,17 @@ static float g_saVolumeDb = 0.0f; // прибавка к NPC-звуку двиг
 static float g_saWorldDb  = 0.0f; // приглушение мира (<= 0)
 
 // 20 * log10(pct / 100); 0% -> -100 дБ (в SA это тишина)
+// 20 * log10(r) для r > 0, без CRT.
+static float AmpToDb(float r) {
+    __asm__("fld1\n\tfxch\n\tfyl2x" : "=t"(r) : "0"(r)); // log2(r)
+    return r * 6.0205999f;                               // 20 * log10(2)
+}
+
 static float PercentToDb(uint32_t pct) {
     if (pct == 0) {
         return -100.0f;
     }
-    float r = (float)pct / 100.0f;
-    __asm__("fld1\n\tfxch\n\tfyl2x" : "=t"(r) : "0"(r)); // log2(r) без CRT
-    return r * 6.0205999f;                               // 20 * log10(2)
+    return AmpToDb((float)pct / 100.0f);
 }
 
 static uint32_t g_worldVolume = 100; // проценты, 0..100
@@ -238,20 +251,38 @@ extern "C" {
     uint8_t dpe_vc_cars  __asm__("dpe_vc_cars")  = 1;
     uint8_t dpe_vc_bikes __asm__("dpe_vc_bikes") = 1;
     uint8_t dpe_iii_cars __asm__("dpe_iii_cars") = 1;
-    uint8_t dpe_vc_muscle __asm__("dpe_vc_muscle") = 0; // AltMuscleSound=1 (только VC)
+    uint8_t dpe_muscle   __asm__("dpe_muscle")   = 1; // AltMuscleSound=1 (III и VC)
 }
 
-// Маслкары (только VC): модели, которым под газом ставится звук разгона игрока.
-// См. раздел Vice City ниже.
-static const wchar_t MUSCLE_DEFAULT_CARS[] = L"164,169,205,206,207,224,232,233,234,235";
-static uint8_t  g_muscleModels[32];      // битовая карта по номеру модели (0..255)
+// Маслкары (III и VC): модели, которым под газом ставится звук разгона игрока. Список
+// по умолчанию свой у каждой игры (задаётся в DllMain). См. разделы GTA III и Vice City.
+static const wchar_t MUSCLE_CARS_III[] = L"119,129,137";
+static const wchar_t MUSCLE_CARS_VC[]  = L"164,169,205,206,207,224,232,233,234,235";
+static const wchar_t* g_muscleDefaultCars = L"";
+static const uint32_t MUSCLE_MAX_MODEL = 1024;
+static uint8_t  g_muscleModels[MUSCLE_MAX_MODEL / 8]; // битовая карта по номеру модели
 static bool     g_muscleHooked = false;  // стоят вставки (для журнала)
 static uint32_t g_muscleLogged = 0;      // для какой модели уже записана строка в журнал
+
+static bool IsMuscleModel(uint32_t model) {
+    return model < MUSCLE_MAX_MODEL && (g_muscleModels[model >> 3] & (1u << (model & 7)));
+}
+
+// ExceptionVehicles: модели, для которых Cars, Bikes или Quads работают наоборот.
+// Битовая карта по номеру модели, её читают и заглушки III и VC.
+extern "C" {
+    uint8_t dpe_exceptions[MUSCLE_MAX_MODEL / 8] __asm__("dpe_exceptions") = {};
+}
+static bool g_haveExceptions = false; // список не пустой
+
+static bool IsExceptionModel(uint32_t model) {
+    return model < MUSCLE_MAX_MODEL && (dpe_exceptions[model >> 3] & (1u << (model & 7)));
+}
 
 // "164, 205;206" -> битовая карта. Всё, что не цифра, считается разделителем.
 static void ParseModelList(const wchar_t* s, uint8_t* bits) {
     volatile uint8_t* clear = bits; // без memset из CRT
-    for (int i = 0; i < 32; ++i) clear[i] = 0;
+    for (uint32_t i = 0; i < MUSCLE_MAX_MODEL / 8; ++i) clear[i] = 0;
     while (*s) {
         if (*s < L'0' || *s > L'9') { ++s; continue; }
         uint32_t v = 0;
@@ -259,7 +290,7 @@ static void ParseModelList(const wchar_t* s, uint8_t* bits) {
             if (v < 100000) v = v * 10 + (uint32_t)(*s - L'0');
             ++s;
         }
-        if (v < 256) bits[v >> 3] |= (uint8_t)(1u << (v & 7));
+        if (v < MUSCLE_MAX_MODEL) bits[v >> 3] |= (uint8_t)(1u << (v & 7));
     }
 }
 
@@ -541,21 +572,47 @@ static int ReadSetting(const wchar_t* key, int defaultValue) {
 // При старте вызывается из DllMain, далее только из игрового потока.
 static void LoadSettings(bool reloading = false) {
     if (!g_haveIni || !g_gameIniSection) {
+        ParseModelList(g_muscleDefaultCars, g_muscleModels); // без ini: список по умолчанию
         return;
     }
-    const bool cars  = ReadSetting(L"Cars", 1) != 0;
-    const bool bikes = ReadSetting(L"Bikes", 1) != 0;
-    const bool quads = ReadSetting(L"Quads", 1) != 0;
+    // Enabled=0: всё как без мода (звук игрока, громкость 100), но ReloadKey работает,
+    // и мод можно включить обратно прямо в игре.
+    const bool enabled = ReadSetting(L"Enabled", 1) != 0;
+    bool cars  = ReadSetting(L"Cars", 1) != 0;
+    bool bikes = ReadSetting(L"Bikes", 1) != 0;
+    bool quads = ReadSetting(L"Quads", 1) != 0;
     int vol = ReadSetting(L"Volume", 100);
     if (vol < 0)    vol = 0;
     if (vol > 1000) vol = 1000;
     int world = ReadSetting(L"WorldVolume", 100);
     if (world < 0)   world = 0;
     if (world > 100) world = 100;
+    uint8_t exceptions[MUSCLE_MAX_MODEL / 8];
+    {
+        wchar_t buf[1024];
+        GetPrivateProfileStringW(g_gameIniSection, L"ExceptionVehicles", L"", buf, 1024, g_iniPath);
+        ParseModelList(enabled ? buf : L"", exceptions);
+    }
+    if (!enabled) {
+        cars = bikes = quads = false;
+        vol = 100;
+        world = 100;
+    }
+    bool exceptionsChanged = false, anyException = false;
+    for (uint32_t i = 0; i < MUSCLE_MAX_MODEL / 8; ++i) {
+        exceptionsChanged |= exceptions[i] != dpe_exceptions[i];
+        anyException |= exceptions[i] != 0;
+    }
 
-    if (reloading && !g_isSA && (cars != g_cars || (g_hasBikes && bikes != g_bikes))) {
+    if (reloading && !g_isSA &&
+        (cars != g_cars || (g_hasBikes && bikes != g_bikes) || exceptionsChanged)) {
         ResetPlayerEngine();
     }
+    for (uint32_t i = 0; i < MUSCLE_MAX_MODEL / 8; ++i) {
+        dpe_exceptions[i] = exceptions[i];
+    }
+    g_haveExceptions = anyException;
+    g_enabled = enabled;
     g_cars = cars;
     g_bikes = bikes;
     g_quads = quads;
@@ -565,12 +622,12 @@ static void LoadSettings(bool reloading = false) {
     dpe_vc_bikes = g_bikes ? 1 : 0;
     dpe_iii_cars = g_cars  ? 1 : 0;
 
-    // Маслкары (читает только VC). Без строки AltMuscleSound функция выключена.
-    wchar_t list[512];
-    GetPrivateProfileStringW(g_gameIniSection, L"AltMuscleSoundCars", MUSCLE_DEFAULT_CARS, list, 512, g_iniPath);
+    // Маслкары (читают только III и VC). Без строки AltMuscleSound функция включена.
+    wchar_t list[1024];
+    GetPrivateProfileStringW(g_gameIniSection, L"AltMuscleSoundCars", g_muscleDefaultCars, list, 1024, g_iniPath);
     ParseModelList(list, g_muscleModels);
     g_muscleLogged = 0;
-    dpe_vc_muscle = ReadSetting(L"AltMuscleSound", 0) != 0 ? 1 : 0;
+    dpe_muscle = enabled && ReadSetting(L"AltMuscleSound", 1) != 0 ? 1 : 0;
 
     g_saVolumeDb = PercentToDb(dpe_volume);
     g_saWorldDb  = PercentToDb(g_worldVolume);
@@ -625,14 +682,29 @@ static int ParseKey(const wchar_t* s) {
 static void LogSettings(const char* prefix) {
     LogLine l; l.n = 0;
     LStr(l, prefix);
+    if (!g_enabled) {
+        LStr(l, "Enabled=0 (the mod is off in this game)");
+        LogWrite(l);
+        return;
+    }
     LStr(l, "Cars=");  LInt(l, g_cars);
     LStr(l, " Bikes="); LInt(l, g_bikes);
     LStr(l, " Quads="); LInt(l, g_quads);
     LStr(l, " Volume=");      LInt(l, (int)dpe_volume);
     LStr(l, " WorldVolume="); LInt(l, (int)g_worldVolume);
-    if (g_gameIniSection && g_gameIniSection[0] == L'V') { // только VC
-        LStr(l, " AltMuscleSound="); LInt(l, dpe_vc_muscle);
+    if (!g_isSA) {                                   // только III и VC
+        LStr(l, " AltMuscleSound="); LInt(l, dpe_muscle);
     }
+    LStr(l, " ExceptionVehicles=");
+    bool first = true;
+    for (uint32_t m = 0; m < MUSCLE_MAX_MODEL; ++m) {
+        if (!IsExceptionModel(m)) continue;
+        if (l.n > (int)sizeof(l.s) - 16) { LStr(l, ",..."); break; }
+        if (!first) LStr(l, ",");
+        LInt(l, (int)m);
+        first = false;
+    }
+    if (first) LStr(l, "none");
     LogWrite(l);
 }
 
@@ -683,6 +755,189 @@ __asm__(
     "    ret\n"
 );
 
+// ---------- Поиск петли в записи разгона ----------
+//
+// Нужен для заменённых звуков GTA III и Vice City. Ищет в записи
+// участок 0,2-0,32 с, который можно зациклить без щелчка и скачка громкости.
+//
+// 1. Запись прореживается до ~5500 Гц (сумма D соседних отсчётов).
+// 2. Начало петли ищется в окне searchFrom..searchTo секунд (обычно 0,4-2,1 с; начало окна
+//    не дальше 20% записи, если не задан exactFrom; конец не дальше 50% записи и maxStart
+//    отсчётов), конец петли не дальше 85% записи. Для каждой длины петли L скользящим окном 2W (20 мс) считается
+//    корреляция окна вокруг начала с окном вокруг конца; минус штраф за разницу громкости
+//    50 мс после начала и 50 мс перед концом; минус 1, если участок тише половины
+//    средней громкости записи (провалы при переключении передач).
+// 3. Восемь лучших несовпадающих вариантов уточняются на полной частоте (±2D отсчётов
+//    на каждом конце) той же мерой.
+// Результат: начало и конец петли в отсчётах, корреляция стыка (1 = идеально) и итоговая
+// оценка. Всё считается один раз на запись (~10-30 мс), дальше берётся из кэша.
+
+static double LfSqrt(double v) { __asm__("fsqrt" : "+t"(v)); return v; }
+static double LfAbs(double v)  { return v < 0 ? -v : v; }
+
+static const int32_t LF_MAX      = 32768; // прореженных отсчётов (~5,5 с)
+static const int32_t LF_MAX_LAGS = 1024;
+static const int32_t LF_CANDS    = 8;
+static int32_t g_lfY[LF_MAX];
+static int64_t g_lfC2[LF_MAX + 1];
+static double  g_lfEn[LF_MAX], g_lfRa[LF_MAX], g_lfRb[LF_MAX];
+static double  g_lfBestSc[LF_MAX_LAGS];
+static int32_t g_lfBestS[LF_MAX_LAGS];
+static uint8_t g_lfUsed[LF_MAX_LAGS];
+
+struct LoopFound {
+    uint32_t start, end; // отсчёты от начала записи
+    double   ncc;        // корреляция стыка
+    double   score;      // корреляция минус штраф за громкость
+};
+
+static int64_t LfDot(const int16_t* a, const int16_t* b, int32_t n) {
+    int64_t s = 0;
+    for (int32_t i = 0; i < n; ++i) s += (int32_t)a[i] * (int32_t)b[i];
+    return s;
+}
+
+static int32_t LfMin(int32_t a, int32_t b) { return a < b ? a : b; }
+static int32_t LfMax(int32_t a, int32_t b) { return a > b ? a : b; }
+
+struct LoopWindow {
+    double   searchFrom, searchTo; // секунды
+    uint32_t maxStart;             // предел начала петли в отсчётах (0 = нет)
+    bool     exactFrom;            // не сдвигать начало окна к 20% записи
+};
+static const LoopWindow LOOP_WINDOW_DEFAULT = { 0.4, 2.1, 0, false };
+
+static bool FindLoop(const int16_t* x, uint32_t count, uint32_t rate, LoopFound* out,
+                     const LoopWindow& win = LOOP_WINDOW_DEFAULT) {
+    if (rate < 4000 || rate > 96000 || count < rate / 2 || count > 0x4000000) {
+        return false;
+    }
+    const int32_t n = (int32_t)count;
+    const int32_t D = LfMax(1, (int32_t)((rate + 2750) / 5500));
+    const double fd = (double)rate / D;
+    const int32_t m = LfMin(n / D, LF_MAX);
+    const int32_t W = LfMax(8, (int32_t)(0.01 * fd));
+    const int32_t R = LfMax(1, (int32_t)(0.05 * fd));
+    const int32_t s0 = LfMax(win.exactFrom ? (int32_t)(win.searchFrom * fd)
+                                           : LfMin((int32_t)(win.searchFrom * fd), (int32_t)(0.2 * m)), W + R + 1);
+    int32_t s1 = LfMin((int32_t)(win.searchTo * fd), (int32_t)(0.5 * m));
+    if (win.maxStart) {
+        s1 = LfMin(s1, ((int32_t)win.maxStart - 2 * D) / D);
+    }
+    const int32_t l0 = (int32_t)(0.2 * fd), l1 = (int32_t)(0.32 * fd);
+    const int32_t emax = LfMin((int32_t)(0.85 * m), m - W - R - 1);
+    if (s1 <= s0 || emax - l0 <= s0 || l1 - l0 + 1 > LF_MAX_LAGS) {
+        return false;
+    }
+
+    int32_t* y = g_lfY;
+    int64_t* c2 = g_lfC2;
+    c2[0] = 0;
+    for (int32_t k = 0; k < m; ++k) {
+        int32_t s = 0;
+        for (int32_t j = 0; j < D; ++j) s += x[k * D + j];
+        y[k] = s;
+        c2[k + 1] = c2[k] + (int64_t)s * s;
+    }
+    const double glob2 = (double)c2[m] / m;
+    for (int32_t k = 0; k < m; ++k) {
+        g_lfEn[k] = (k >= W && k + W <= m) ? LfSqrt((double)(c2[k + W] - c2[k - W])) : 0.0;
+        g_lfRa[k] = k + R <= m ? LfSqrt((double)(c2[k + R] - c2[k]) / R) : 0.0;
+        g_lfRb[k] = k >= R ? LfSqrt((double)(c2[k] - c2[k - R]) / R) : 0.0;
+    }
+
+    // Лучшее начало для каждой длины петли.
+    for (int32_t L = l0; L <= l1; ++L) {
+        const int32_t idx = L - l0;
+        g_lfBestSc[idx] = -1e30;
+        g_lfBestS[idx]  = -1;
+        g_lfUsed[idx]   = 0;
+        const int32_t hi = LfMin(s1, emax - L);
+        if (hi <= s0) continue;
+        int64_t num = 0;
+        for (int32_t k = s0 - W; k < s0 + W; ++k) num += (int64_t)y[k] * y[k + L];
+        for (int32_t s = s0; s < hi; ++s) {
+            if (s > s0) {
+                num += (int64_t)y[s + W - 1] * y[s + W - 1 + L] - (int64_t)y[s - W - 1] * y[s - W - 1 + L];
+            }
+            const double d = g_lfEn[s] * g_lfEn[s + L];
+            const double score = d > 0 ? (double)num / d : -1.0;
+            const double a = g_lfRa[s], b = g_lfRb[s + L];
+            const double pen = LfAbs(a - b) / ((a > b ? a : b) + 1.0);
+            const bool quiet = (double)((c2[s + L] - c2[s]) * 4) < glob2 * L;
+            const double sc = score - 0.5 * pen - (quiet ? 1.0 : 0.0);
+            if (sc > g_lfBestSc[idx]) {
+                g_lfBestSc[idx] = sc;
+                g_lfBestS[idx]  = s;
+            }
+        }
+    }
+
+    // До восьми лучших вариантов, не похожих друг на друга.
+    int32_t candS[LF_CANDS], candL[LF_CANDS], nc = 0;
+    for (;;) {
+        int32_t pick = -1;
+        for (int32_t i = 0; i <= l1 - l0; ++i) {
+            if (g_lfUsed[i] || g_lfBestS[i] < 0) continue;
+            if (pick < 0 || g_lfBestSc[i] > g_lfBestSc[pick] ||
+                (g_lfBestSc[i] == g_lfBestSc[pick] && g_lfBestS[i] < g_lfBestS[pick])) {
+                pick = i;
+            }
+        }
+        if (pick < 0) break;
+        g_lfUsed[pick] = 1;
+        const int32_t s = g_lfBestS[pick], L = pick + l0;
+        bool distinct = true;
+        for (int32_t j = 0; j < nc; ++j) {
+            const int32_t ds = s - candS[j], dl = L - candL[j];
+            if ((ds < 0 ? -ds : ds) <= W && (dl < 0 ? -dl : dl) <= W) distinct = false;
+        }
+        if (!distinct) continue;
+        candS[nc] = s; candL[nc] = L;
+        if (++nc == LF_CANDS) break;
+    }
+    if (nc == 0) return false;
+
+    // Уточнение на полной частоте.
+    const int32_t Wf = LfMax(8, (int32_t)(0.01 * rate));
+    const int32_t Rf = LfMax(1, (int32_t)(0.05 * rate));
+    bool found = false;
+    double bestTot = 0;
+    for (int32_t c = 0; c < nc; ++c) {
+        const int32_t S = candS[c] * D, E = (candS[c] + candL[c]) * D;
+        for (int32_t ds = -2 * D; ds <= 2 * D; ++ds) {
+            const int32_t a = S + ds;
+            if (a - Wf < 0 || a + Rf > n || (win.maxStart && (uint32_t)a > win.maxStart)) continue;
+            const double na = LfSqrt((double)LfDot(x + a - Wf, x + a - Wf, 2 * Wf));
+            const double ea = LfSqrt((double)LfDot(x + a, x + a, Rf) / Rf);
+            for (int32_t de = -2 * D; de <= 2 * D; ++de) {
+                const int32_t b = E + de;
+                if (b + Wf > n || b - Rf < 0) continue;
+                const double nb = LfSqrt((double)LfDot(x + b - Wf, x + b - Wf, 2 * Wf));
+                const double den = na * nb;
+                const double v = den > 0 ? (double)LfDot(x + a - Wf, x + b - Wf, 2 * Wf) / den : -1.0;
+                const double eb = LfSqrt((double)LfDot(x + b - Rf, x + b - Rf, Rf) / Rf);
+                const double tot = v - 0.5 * LfAbs(ea - eb) / ((ea > eb ? ea : eb) + 1.0);
+                if (!found || tot > bestTot) {
+                    found = true;
+                    bestTot = tot;
+                    out->start = (uint32_t)a;
+                    out->end = (uint32_t)b;
+                    out->ncc = v;
+                    out->score = tot;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+// Минимальная оценка петли, найденной автоматически (1 = идеальный стык). У штатных записей
+// всех трёх игр она 0,75-0,98, у шума около 0,2, у тишины -1.
+static const double LOOP_MIN_SCORE = 0.5;
+
+enum : uint8_t { LOOP_UNKNOWN = 0, LOOP_STOCK, LOOP_FOUND, LOOP_NONE };
+
 // ---------- GTA San Andreas 1.0 US ----------
 
 static const uintptr_t SA_PLAYER_ENGINE     = 0x4FBB10; // CAEVehicleAudioEntity::ProcessPlayerVehicleEngine
@@ -720,7 +975,13 @@ static void __fastcall SaEngineHook(void* self, void* /*edx*/, SaVehicleParams* 
     // CQuadBike наследует базовый тип автомобиля и задаёт подтип QUAD.
     const bool isQuad = vp->SpecificVehicleType == SA_VEHICLE_TYPE_QUAD ||
                         vp->BaseVehicleType == SA_VEHICLE_TYPE_QUAD;
-    const bool npc = isQuad ? g_quads : vp->BaseVehicleType == SA_VEHICLE_TYPE_BIKE ? g_bikes : g_cars;
+    bool npc = isQuad ? g_quads : vp->BaseVehicleType == SA_VEHICLE_TYPE_BIKE ? g_bikes : g_cars;
+    if (g_haveExceptions) {
+        const uint8_t* veh = *(uint8_t* const*)((uint8_t*)self + 4); // CAEAudioEntity::m_Entity
+        if (veh && IsExceptionModel(*(const uint16_t*)(veh + 0x22))) {
+            npc = !npc;                     // ExceptionVehicles: наоборот
+        }
+    }
     if (g_flexible) {
         if (self == g_saLastSelf && npc != g_saLastNpc) {
             if (npc) {
@@ -881,7 +1142,8 @@ static bool IsSA10US() {
 }
 
 static bool PatchSA() {
-    const bool needWrapper = g_flexible || dpe_volume != 100; // Volume работает через обёртку
+    // Volume и ExceptionVehicles работают через обёртку
+    const bool needWrapper = g_flexible || dpe_volume != 100 || g_haveExceptions;
     if (needWrapper || g_cars || g_bikes || g_quads) {
         // ProcessVehicle вызывает двигатель игрока из веток AE_CAR и AE_BIKE.
         const uintptr_t hook = !needWrapper && g_cars && g_bikes && g_quads
@@ -967,6 +1229,11 @@ __asm__(
     "    movswl 0x5c(%esi), %eax\n"
     "    cmpl   $0xbb, %eax\n"
     "    je     1f\n"                    // гольф-кар -> NPC, как в оригинале
+    "    cmpl   $1024, %eax\n"
+    "    jae    3f\n"
+    "    btl    %eax, dpe_exceptions\n"  // модель в ExceptionVehicles?
+    "    jc     4f\n"
+    "3:\n"
     "    cmpl   $5, (%edi)\n"            // params.m_VehicleType == VEHICLE_TYPE_BIKE
     "    je     2f\n"
     "    cmpb   $0, dpe_vc_cars\n"
@@ -975,6 +1242,16 @@ __asm__(
     "2:\n"
     "    cmpb   $0, dpe_vc_bikes\n"
     "    jne    1f\n"
+    "    jmp    *dpe_vc_player\n"
+    "4:\n"                              // исключение: наоборот
+    "    cmpl   $5, (%edi)\n"
+    "    je     5f\n"
+    "    cmpb   $0, dpe_vc_cars\n"
+    "    je     1f\n"
+    "    jmp    *dpe_vc_player\n"
+    "5:\n"
+    "    cmpb   $0, dpe_vc_bikes\n"
+    "    je     1f\n"
     "    jmp    *dpe_vc_player\n"
     "1:\n"
     "    jmp    *dpe_vc_npc\n"
@@ -1021,52 +1298,294 @@ __asm__(
     "    ret\n"
 );
 
-// Маслкары. В ветке NPC под газом играет короткая петля оборотов (SFX_CAR_REV, номер
-// в aVehicleSettings[i].m_nAccelerationSampleIndex), у которой игра меняет частоту.
-// У ветки игрока (ProcessPlayersVehicleEngine, 0x5F0EA0) свои сэмплы, на каждый банк
-// двигателя по три подряд, все в банке 0, который загружен всегда:
-//   soundOffset = 3 * (bank - 4)
-//   0x17F + soundOffset  запись разгона, играет один раз на отдельном канале
-//   0x180 + soundOffset  петля после разгона
-//   0x181 + soundOffset  сброс газа
+// Маслкары (GTA III и Vice City). В ветке NPC под газом играет короткая петля оборотов
+// (SFX_CAR_REV, номер в aVehicleSettings[i].m_nAccelerationSampleIndex), у которой игра
+// меняет частоту. У ветки игрока (ProcessPlayersVehicleEngine) свои сэмплы, на каждый
+// банк двигателя (aVehicleSettings[i] + 4) по три подряд, все в банке сэмплов 0, который
+// загружен всегда:
+//   VC:  банки 4..14, первый сэмпл 0x17F + 3 * (банк - 4)
+//   III: банки 1..8,  первый сэмпл 0x159 + 3 * (банк - 1)
+//   первый  запись разгона, играет один раз на отдельном канале
+//   второй  петля после разгона
+//   третий  сброс газа
 // Громкий "сочный" звук маслкаров - это запись разгона. Мод ставит её машине игрока
 // из списка AltMuscleSoundCars в ветке NPC вместо петли оборотов и зацикливает в ней короткий
 // участок. Сэмпл не меняется при смене передачи, а частоту задаёт ветка NPC.
+// Записи разгона в III и VC одни и те же: восемь банков III совпадают по размеру, частоте
+// и содержимому с банками VC 14, 13, 5, 6, 7, 8, 9 и 10.
 //
 // Петля. У сэмпла в очереди есть точки петли (m_nLoopStart, m_nLoopEnd, в байтах от
-// начала сэмпла); игра передаёт их в SetChannelLoopPoints (0x5D66E0) как есть. Звук
-// играет от начала до конца петли и дальше повторяет участок между точками. Точки для
-// каждого банка подобраны по самим записям из штатного sfx.RAW: участок около 0,2-0,3 с
-// после начала разгона, на концах которого форма волны совпадает (стык не хуже, чем
-// у штатных петель игры). Размер и частота записи сверяются с таблицей игры
-// (cSampleManager, 0x983B90 + 0x15C, шаг 20: смещение, размер, частота, точки петли).
-// Если звуки игры заменены, точки не подходят, и машина звучит как обычный NPC.
+// начала сэмпла); игра передаёт их в SetChannelLoopPoints как есть. Звук играет от
+// начала до конца петли и дальше повторяет участок между точками. Для штатных записей
+// точки подобраны заранее (таблица ниже): участок около 0,2-0,3 с, на концах которого
+// форма волны совпадает. Размер и частота записи сверяются с таблицей игры
+// (cSampleManager::m_aSamples: смещение, размер, частота, точки петли; шаг 20). Если они
+// другие (звуки заменены), петлю ищет FindLoop прямо в загруженной записи: банк 0 лежит
+// в памяти целиком, адрес = nSampleBankMemoryStartAddress[0] + смещение сэмпла (как
+// в cSampleManager::InitialiseChannel). Если хорошей петли нет, машина звучит как NPC.
 //
-// Частота. Ветка NPC считает для своей петли 14000 + 1200 * передача + 18000 * обороты.
-// Ветка игрока проигрывает запись разгона на частоте от 22050 до 28050 Гц, и вместе
-// с ростом оборотов внутри записи высота мотора меняется примерно в полтора раза.
-// Мод переводит диапазон NPC в близкий: 19845 Гц на первой передаче без оборотов,
-// 32031 Гц на первой передаче на полных оборотах:
+// Частота. Ветка NPC считает для своей петли 14000 + 1200 * передача + 18000 * обороты
+// (одинаково в III и VC). Ветка игрока проигрывает запись разгона на частоте около
+// 22050-28050 Гц, и вместе с ростом оборотов внутри записи высота мотора меняется
+// примерно в полтора раза. Мод переводит диапазон NPC в близкий: 19845 Гц на первой
+// передаче без оборотов, 32031 Гц на первой передаче на полных оборотах:
 //   частота = 19845 + (частота NPC - 15200) * 0,677
-// и умножает её на (частота записи / 22050): у банка 8 запись сделана на 11025 Гц.
+// и умножает её на (частота записи / 22050): например, у банка 8 в VC запись на 11025 Гц.
 //
-// Вставка 1. Код 0x5F2873..0x5F288F (ebx = cAudioManager, edi = cVehicleParams*, ebp = частота):
+// Вставка 1 стоит там, где ветка NPC записывает номер сэмпла под газом:
+//   mov  [ebx+0x1C], eax          ; m_sQueueSample.m_nSampleIndex
+//   mov  dword [ebx+0x18], 2      ; m_sQueueSample.m_nCounter
+// Эти две инструкции (10 байт) заменяются на "call заглушка" и 5 nop. Внутрь заменённых
+// байт никто не прыгает. FPU-стек здесь пуст, флаги не нужны. ebx = cAudioManager,
+// edi = cVehicleParams*. Частота лежит в ebp (VC, 0x5F2886) или в [esp+4] (III, 0x56ABB5).
+//
+// Вставка 2 перед постановкой сэмпла в очередь:
+//   call GetSampleLoopEndOffset
+//   mov  ecx, ebx                 ; <- заменяется (5 байт) на "call dpe_muscle_loop_stub"
+//   mov  [ebx+0x3C], eax          ;    m_sQueueSample.m_nLoopEnd
+// Заглушка делает то же самое и, если вставка 1 в этом вызове подменила сэмпл,
+// записывает свои точки петли. VC: 0x5F297C, III: 0x56AC3D.
+
+struct MuscleGame {
+    uintptr_t findPlayerVehicle;
+    uint32_t  paramsVehicle;   // cVehicleParams::m_pVehicle
+    uint32_t  paramsIndex;     // cVehicleParams::m_nIndex
+    uint32_t  freqReg;         // где частота: номер слова от esp после pushal
+    uintptr_t settings;        // aVehicleSettings, шаг 28, +4 = банк двигателя
+    uint32_t  settingsCount;
+    uint32_t  bankFirst, bankLast;
+    uint32_t  sampleFirst;     // запись разгона первого банка
+    uintptr_t sampleTable;     // cSampleManager::m_aSamples
+    uintptr_t bankMemory;      // nSampleBankMemoryStartAddress[0]
+    uintptr_t bankFirstSample; // номер первого сэмпла банка 0
+    uintptr_t bankLoaded;      // банк 0 загружен (байт)
+};
+
+static const MuscleGame VC_MUSCLE = {
+    0x4BC1E0, 0xC, 0x14, 2, 0x6AD1A0, 107, 4, 14, 0x17F,
+    0x983B90 + 0x15C, 0x94B788, 0x7E45D8, 0xA10978,
+};
+static const MuscleGame III_MUSCLE = {
+    0x4A10C0, 0x8, 0x10, 10, 0x606204, 61, 1, 8, 0x159,
+    0x7341E0 + 0x158, 0x87C7D8, 0x6FAB70, 0x95CC4C,
+};
+
+// Штатные записи разгона (VC и III) и точки петли в них (байты).
+struct StockAccelLoop {
+    uint32_t size;       // размер записи, для сверки
+    uint32_t freq;       // частота записи, для сверки
+    uint32_t loopStart;
+    uint32_t loopEnd;
+};
+static const StockAccelLoop STOCK_ACCEL_LOOPS[11] = {
+    { 111428, 22050,  27764,  37674 }, // VC банк 4, сэмпл 0x17F
+    { 158210, 22050,  24298,  34746 }, // VC банк 5, сэмпл 0x182; III банк 3
+    { 216018, 22050,  81880,  90980 }, // VC банк 6, сэмпл 0x185; III банк 4
+    { 176534, 22050,  84332,  98612 }, // VC банк 7, сэмпл 0x188; III банк 5
+    { 138684, 11025,  45086,  49630 }, // VC банк 8, сэмпл 0x18B; III банк 6
+    { 122024, 22050,  40270,  49132 }, // VC банк 9, сэмпл 0x18E; III банк 7
+    { 155374, 22050,  20302,  29380 }, // VC банк 10, сэмпл 0x191; III банк 8
+    { 122318, 22048,  20628,  30728 }, // VC банк 11, сэмпл 0x194
+    { 112896, 22050,  30768,  43468 }, // VC банк 12, сэмпл 0x197
+    { 186480, 22050,  28062,  38246 }, // VC банк 13, сэмпл 0x19A; III банк 2
+    { 204986, 22050,  91338, 105130 }, // VC банк 14, сэмпл 0x19D; III банк 1
+};
+
+struct AccelLoop {
+    uint8_t  state;
+    uint32_t loopStart, loopEnd; // байты
+    int32_t  quality;            // оценка * 100 (для журнала)
+};
+static AccelLoop g_accelLoops[16]; // по банку двигателя - bankFirst
+
+static const AccelLoop* GetAccelLoop(const MuscleGame& g, uint32_t bank, const uint32_t* entry) {
+    AccelLoop& c = g_accelLoops[bank - g.bankFirst];
+    if (c.state == LOOP_UNKNOWN) {
+        for (const StockAccelLoop& s : STOCK_ACCEL_LOOPS) {
+            if (entry[1] == s.size && entry[2] == s.freq) {
+                c.state = LOOP_STOCK;
+                c.loopStart = s.loopStart;
+                c.loopEnd = s.loopEnd;
+                c.quality = 0;
+                break;
+            }
+        }
+    }
+    if (c.state == LOOP_UNKNOWN) {
+        // Заменённая запись: ищем петлю в памяти. Пока банк не загружен, ждём.
+        if (!*(const uint8_t*)g.bankLoaded) {
+            return nullptr;
+        }
+        const uintptr_t mem = *(const uintptr_t*)g.bankMemory;
+        const uint32_t first = *(const uint32_t*)g.bankFirstSample;
+        const uint32_t base = ((const uint32_t*)(g.sampleTable + first * 20))[0];
+        const uintptr_t data = mem + entry[0] - base;
+        LoopFound r = {0, 0, 0.0, 0.0};
+        c.state = LOOP_NONE;
+        c.quality = 0;
+        if (mem && entry[0] >= base && entry[1] >= 4 && IsReadable(data, entry[1]) &&
+            FindLoop((const int16_t*)data, entry[1] / 2, entry[2], &r) && r.score >= LOOP_MIN_SCORE) {
+            c.state = LOOP_FOUND;
+            c.loopStart = r.start * 2;
+            c.loopEnd = r.end * 2;
+            c.quality = (int32_t)(r.score * 100);
+        }
+    }
+    return c.state == LOOP_STOCK || c.state == LOOP_FOUND ? &c : nullptr;
+}
+
+static void LogMuscle(uint32_t model, uint32_t bank, uint32_t sample, const uint32_t* entry, const AccelLoop* loop) {
+    LogLine l; l.n = 0;
+    LStr(l, "muscle: model "); LInt(l, (int)model);
+    LStr(l, ", bank ");        LInt(l, (int)bank);
+    if (sample) { LStr(l, ", sample "); LHex(l, sample); }
+    if (loop) {
+        LStr(l, ", loop "); LInt(l, (int)loop->loopStart); LStr(l, ".."); LInt(l, (int)loop->loopEnd);
+        if (loop->state == LOOP_STOCK) {
+            LStr(l, " (original sound)");
+        } else {
+            LStr(l, " (found automatically, match "); LInt(l, loop->quality); LStr(l, "%)");
+        }
+    } else {
+        LStr(l, ": no seamless loop found in this sound (size "); LInt(l, (int)entry[1]);
+        LStr(l, ", "); LInt(l, (int)entry[2]); LStr(l, " Hz), keeping the NPC sound");
+    }
+    LogWrite(l);
+}
+
+extern "C" {
+    uint8_t  dpe_muscle_loop   __asm__("dpe_muscle_loop")   = 0; // вставка 1 подменила сэмпл
+    uint32_t dpe_muscle_sample __asm__("dpe_muscle_sample") = 0; // на какой
+    uint32_t dpe_muscle_start  __asm__("dpe_muscle_start")  = 0;
+    uint32_t dpe_muscle_end    __asm__("dpe_muscle_end")    = 0;
+}
+
+// regs: регистры после pushal (edi, esi, ebp, esp, ebx, edx, ecx, eax), дальше адрес
+// возврата заглушки и стек вызывающей функции.
+static void MuscleSample(const MuscleGame& g, uint32_t* regs) {
+    const uint8_t* params = (const uint8_t*)regs[0];
+    uint8_t* am = (uint8_t*)regs[4];
+    const uint8_t* veh = *(uint8_t* const*)(params + g.paramsVehicle);
+    if (!veh || veh != ((FindPlayerVehicleFn)g.findPlayerVehicle)()) {
+        return;                                   // только машина игрока
+    }
+    const uint32_t model = *(const uint16_t*)(veh + 0x5C);
+    if (!IsMuscleModel(model)) {
+        return;
+    }
+    const uint32_t index = *(const uint32_t*)(params + g.paramsIndex);
+    if (index >= g.settingsCount) {
+        return;
+    }
+    const uint32_t bank = *(const uint8_t*)(g.settings + index * 28 + 4);
+    if (bank < g.bankFirst || bank > g.bankLast) {
+        return;                                   // только банки автомобильных двигателей
+    }
+    const uint32_t sample = g.sampleFirst + 3 * (bank - g.bankFirst);
+    const uint32_t* entry = (const uint32_t*)(g.sampleTable + sample * 20);
+    const AccelLoop* loop = GetAccelLoop(g, bank, entry);
+    if (!loop && !*(const uint8_t*)g.bankLoaded) {
+        return;                                   // звуки ещё не загружены
+    }
+    if (g_muscleLogged != model) {                // по строке на модель
+        g_muscleLogged = model;
+        LogMuscle(model, bank, sample, entry, loop);
+    }
+    if (!loop || entry[2] < 4000 || entry[2] > 96000) {
+        return;
+    }
+    int32_t freq = 19845 + ((int32_t)regs[g.freqReg] - 15200) * 677 / 1000;
+    if (freq < 8000)  freq = 8000;
+    if (freq > 44000) freq = 44000;
+    regs[g.freqReg] = (uint32_t)freq * entry[2] / 22050;
+    *(uint32_t*)(am + 0x1C) = sample;
+    *(uint32_t*)(am + 0x18) = 0x40;               // свой счётчик, у ветки NPC таких нет
+    dpe_muscle_sample = sample;
+    dpe_muscle_start = loop->loopStart;
+    dpe_muscle_end   = loop->loopEnd;
+    dpe_muscle_loop  = 1;
+}
+
+extern "C" __attribute__((fastcall)) void VcMuscleSample(uint32_t* regs) __asm__("dpe_vc_muscle_sample");
+extern "C" __attribute__((fastcall)) void VcMuscleSample(uint32_t* regs) { MuscleSample(VC_MUSCLE, regs); }
+extern "C" __attribute__((fastcall)) void IIIMuscleSample(uint32_t* regs) __asm__("dpe_iii_muscle_sample");
+extern "C" __attribute__((fastcall)) void IIIMuscleSample(uint32_t* regs) { MuscleSample(III_MUSCLE, regs); }
+
+extern "C" void VcMuscleStub()   __asm__("dpe_vc_muscle_stub");
+extern "C" void IIIMuscleStub()  __asm__("dpe_iii_muscle_stub");
+extern "C" void MuscleLoopStub() __asm__("dpe_muscle_loop_stub");
+__asm__(
+    ".text\n"
+    ".globl dpe_vc_muscle_stub\n"
+    "dpe_vc_muscle_stub:\n"
+    "    movl   %eax, 0x1c(%ebx)\n"     // оригинал
+    "    movl   $2, 0x18(%ebx)\n"
+    "    movb   $0, dpe_muscle_loop\n"
+    "    cmpb   $0, dpe_muscle\n"
+    "    je     1f\n"
+    "    pushal\n"
+    "    movl   %esp, %ecx\n"
+    "    call   dpe_vc_muscle_sample\n"
+    "    popal\n"
+    "1:\n"
+    "    ret\n"
+    ".globl dpe_iii_muscle_stub\n"
+    "dpe_iii_muscle_stub:\n"
+    "    movl   %eax, 0x1c(%ebx)\n"     // оригинал
+    "    movl   $2, 0x18(%ebx)\n"
+    "    movb   $0, dpe_muscle_loop\n"
+    "    cmpb   $0, dpe_muscle\n"
+    "    je     1f\n"
+    "    pushal\n"
+    "    movl   %esp, %ecx\n"
+    "    call   dpe_iii_muscle_sample\n"
+    "    popal\n"
+    "1:\n"
+    "    ret\n"
+    ".globl dpe_muscle_loop_stub\n"
+    "dpe_muscle_loop_stub:\n"
+    "    movl   %eax, 0x3c(%ebx)\n"     // оригинал
+    "    cmpb   $0, dpe_muscle_loop\n"
+    "    je     1f\n"
+    "    movb   $0, dpe_muscle_loop\n"
+    "    movl   dpe_muscle_sample, %ecx\n"
+    "    cmpl   %ecx, 0x1c(%ebx)\n"     // сэмпл не заменён после вставки 1?
+    "    jne    1f\n"
+    "    movl   dpe_muscle_start, %ecx\n"
+    "    movl   %ecx, 0x38(%ebx)\n"
+    "    movl   dpe_muscle_end, %ecx\n"
+    "    movl   %ecx, 0x3c(%ebx)\n"
+    "1:\n"
+    "    movl   %ebx, %ecx\n"           // оригинал
+    "    ret\n"
+);
+
+// Обе вставки ставятся вместе: либо обе, либо ни одной. site/loopSite - начало
+// сверяемых байт, call/loopCall - куда ставится вызов.
+static bool HookMuscle(uintptr_t site, const uint8_t* orig, size_t origSize, uintptr_t call, void* stub,
+                       uintptr_t loopSite, const uint8_t* loopOrig, size_t loopOrigSize, uintptr_t loopCall) {
+    if (!BytesEqual(site, orig, origSize) || !BytesEqual(loopSite, loopOrig, loopOrigSize)) {
+        return false;
+    }
+    uint8_t sampleCode[10], loopCode[5];
+    EncodeBranch(sampleCode, 0xE8, call, (uintptr_t)stub);
+    for (size_t i = 5; i < sizeof(sampleCode); ++i) sampleCode[i] = 0x90;
+    EncodeBranch(loopCode, 0xE8, loopCall, (uintptr_t)&MuscleLoopStub);
+    PatchWrite patches[2] = {
+        {call, sampleCode, sizeof(sampleCode), 0},
+        {loopCall, loopCode, sizeof(loopCode), 0},
+    };
+    return WritePatches(patches, 2);
+}
+
+// Vice City: код 0x5F2873..0x5F288F (ebx = cAudioManager, edi = cVehicleParams*, ebp = частота):
 //   mov  ecx, [edi+0x14]          ; params.m_nIndex
 //   lea  edx, [ecx*8]
 //   sub  edx, ecx
 //   mov  eax, [edx*4+0x6AD1A0]    ; aVehicleSettings[i].m_nAccelerationSampleIndex
-//   mov  [ebx+0x1C], eax          ; <- 0x5F2886, m_sQueueSample.m_nSampleIndex
-//   mov  dword [ebx+0x18], 2      ;    m_sQueueSample.m_nCounter
-// Последние две инструкции (10 байт) заменяются на "call dpe_vc_muscle_stub" и 5 nop.
-// На 0x5F2886 есть переход с 0x5F2805, внутрь заменённых байт никто не прыгает.
-// FPU-стек здесь пуст, флаги не нужны.
-//
-// Вставка 2. Код 0x5F2977..0x5F2980, после него сэмпл уходит в очередь:
-//   call 0x5D6EA0                 ; GetSampleLoopEndOffset
-//   mov  ecx, ebx                 ; <- 0x5F297C
-//   mov  [ebx+0x3C], eax          ;    m_sQueueSample.m_nLoopEnd
-// Две инструкции (5 байт) заменяются на "call dpe_vc_muscle_loop_stub". Он делает то же
-// самое и, если вставка 1 в этом вызове подменила сэмпл, записывает свои точки петли.
+//   mov  [ebx+0x1C], eax          ; <- 0x5F2886, вставка 1
+//   mov  dword [ebx+0x18], 2
+// На 0x5F2886 есть переход с 0x5F2805. Вставка 2: 0x5F2977..0x5F2980.
 static const uintptr_t VC_MUSCLE_SITE = 0x5F287F;
 static const uint8_t VC_MUSCLE_ORIGINAL[] = {
     0x8B, 0x04, 0x95, 0xA0, 0xD1, 0x6A, 0x00,   // mov eax, [edx*4+0x6AD1A0]
@@ -1085,136 +1604,49 @@ static const uint8_t VC_MUSCLE_LOOP_ORIGINAL[] = {
 };
 static const uintptr_t VC_MUSCLE_LOOP_CALL = 0x5F297C;
 
-static const uintptr_t VC_VEHICLE_SETTINGS       = 0x6AD1A0; // aVehicleSettings, шаг 28
-static const uint32_t  VC_VEHICLE_SETTINGS_COUNT = 107;      // модели 130..236
-static const uintptr_t VC_SAMPLE_TABLE           = 0x983B90 + 0x15C; // cSampleManager, шаг 20
-
-// Запись разгона каждого банка в штатном sfx.RAW и точки петли в ней (байты).
-struct VcAccelLoop {
-    uint32_t size;       // размер записи, для сверки
-    uint32_t freq;       // частота записи, для сверки
-    uint32_t loopStart;
-    uint32_t loopEnd;
-};
-static const VcAccelLoop VC_ACCEL_LOOPS[11] = {
-    { 111428, 22050,  27764,  37674 }, // банк 4, сэмпл 0x17F
-    { 158210, 22050,  24298,  34746 }, // банк 5, сэмпл 0x182
-    { 216018, 22050,  81880,  90980 }, // банк 6, сэмпл 0x185
-    { 176534, 22050,  84332,  98612 }, // банк 7, сэмпл 0x188
-    { 138684, 11025,  45086,  49630 }, // банк 8, сэмпл 0x18B
-    { 122024, 22050,  40270,  49132 }, // банк 9, сэмпл 0x18E
-    { 155374, 22050,  20302,  29380 }, // банк 10, сэмпл 0x191
-    { 122318, 22048,  20628,  30728 }, // банк 11, сэмпл 0x194
-    { 112896, 22050,  30768,  43468 }, // банк 12, сэмпл 0x197
-    { 186480, 22050,  28062,  38246 }, // банк 13, сэмпл 0x19A
-    { 204986, 22050,  91338, 105130 }, // банк 14, сэмпл 0x19D
-};
-
-extern "C" {
-    uint8_t  dpe_vc_muscle_loop  __asm__("dpe_vc_muscle_loop")  = 0; // вставка 1 подменила сэмпл
-    uint32_t dpe_vc_muscle_start __asm__("dpe_vc_muscle_start") = 0;
-    uint32_t dpe_vc_muscle_end   __asm__("dpe_vc_muscle_end")   = 0;
-}
-
-// regs: регистры после pushal (edi, esi, ebp, esp, ebx, edx, ecx, eax).
-extern "C" __attribute__((fastcall)) void MuscleSample(uint32_t* regs) __asm__("dpe_vc_muscle_sample");
-extern "C" __attribute__((fastcall)) void MuscleSample(uint32_t* regs) {
-    const uint8_t* params = (const uint8_t*)regs[0];
-    uint8_t* am = (uint8_t*)regs[4];
-    const uint8_t* veh = *(uint8_t* const*)(params + 0xC);
-    if (!veh || veh != ((FindPlayerVehicleFn)0x4BC1E0)()) {
-        return;                                   // только машина игрока
-    }
-    const uint32_t model = *(const uint16_t*)(veh + 0x5C);
-    if (model >= 256 || !(g_muscleModels[model >> 3] & (1u << (model & 7)))) {
-        return;
-    }
-    const uint32_t index = *(const uint32_t*)(params + 0x14);
-    if (index >= VC_VEHICLE_SETTINGS_COUNT) {
-        return;
-    }
-    const uint32_t bank = *(const uint8_t*)(VC_VEHICLE_SETTINGS + index * 28 + 4);
-    if (bank < 4 || bank > 14) {
-        return;                                   // только банки автомобильных двигателей
-    }
-    const uint32_t sample = 0x17F + 3 * (bank - 4);
-    const VcAccelLoop& loop = VC_ACCEL_LOOPS[bank - 4];
-    const uint32_t* entry = (const uint32_t*)(VC_SAMPLE_TABLE + sample * 20);
-    const bool stock = entry[1] == loop.size && entry[2] == loop.freq;
-    if (g_muscleLogged != model) {                // по строке на модель
-        g_muscleLogged = model;
-        LogLine l; l.n = 0;
-        LStr(l, "muscle: model "); LInt(l, (int)model);
-        LStr(l, ", bank ");        LInt(l, (int)bank);
-        LStr(l, ", sample ");      LHex(l, sample);
-        if (stock) {
-            LStr(l, ", loop "); LInt(l, (int)loop.loopStart); LStr(l, ".."); LInt(l, (int)loop.loopEnd);
-        } else {
-            LStr(l, ": not the original sound (size "); LInt(l, (int)entry[1]);
-            LStr(l, ", "); LInt(l, (int)entry[2]); LStr(l, " Hz), keeping the NPC sound");
-        }
-        LogWrite(l);
-    }
-    if (!stock) {
-        return;
-    }
-    int32_t freq = 19845 + ((int32_t)regs[2] - 15200) * 677 / 1000;
-    if (freq < 8000) freq = 8000;
-    regs[2] = (uint32_t)freq * loop.freq / 22050;
-    *(uint32_t*)(am + 0x1C) = sample;
-    *(uint32_t*)(am + 0x18) = 0x40;               // свой счётчик, у ветки NPC таких нет
-    dpe_vc_muscle_start = loop.loopStart;
-    dpe_vc_muscle_end   = loop.loopEnd;
-    dpe_vc_muscle_loop  = 1;
-}
-
-extern "C" void VcMuscleStub()     __asm__("dpe_vc_muscle_stub");
-extern "C" void VcMuscleLoopStub() __asm__("dpe_vc_muscle_loop_stub");
-__asm__(
-    ".text\n"
-    ".globl dpe_vc_muscle_stub\n"
-    "dpe_vc_muscle_stub:\n"
-    "    movl   %eax, 0x1c(%ebx)\n"     // оригинал
-    "    movl   $2, 0x18(%ebx)\n"
-    "    movb   $0, dpe_vc_muscle_loop\n"
-    "    cmpb   $0, dpe_vc_muscle\n"
-    "    je     1f\n"
-    "    pushal\n"
-    "    movl   %esp, %ecx\n"
-    "    call   dpe_vc_muscle_sample\n"
-    "    popal\n"
-    "1:\n"
-    "    ret\n"
-    ".globl dpe_vc_muscle_loop_stub\n"
-    "dpe_vc_muscle_loop_stub:\n"
-    "    movl   %eax, 0x3c(%ebx)\n"     // оригинал
-    "    cmpb   $0, dpe_vc_muscle_loop\n"
-    "    je     1f\n"
-    "    movb   $0, dpe_vc_muscle_loop\n"
-    "    movl   dpe_vc_muscle_start, %ecx\n"
-    "    movl   %ecx, 0x38(%ebx)\n"
-    "    movl   dpe_vc_muscle_end, %ecx\n"
-    "    movl   %ecx, 0x3c(%ebx)\n"
-    "1:\n"
-    "    movl   %ebx, %ecx\n"           // оригинал
-    "    ret\n"
-);
-
-// Обе вставки ставятся вместе: либо обе, либо ни одной.
 static bool HookVcMuscle() {
-    if (!BytesEqual(VC_MUSCLE_SITE, VC_MUSCLE_ORIGINAL, sizeof(VC_MUSCLE_ORIGINAL)) ||
-        !BytesEqual(VC_MUSCLE_LOOP_SITE, VC_MUSCLE_LOOP_ORIGINAL, sizeof(VC_MUSCLE_LOOP_ORIGINAL))) {
-        return false;
-    }
-    uint8_t sampleCode[10], loopCode[5];
-    EncodeBranch(sampleCode, 0xE8, VC_MUSCLE_CALL, (uintptr_t)&VcMuscleStub);
-    for (size_t i = 5; i < sizeof(sampleCode); ++i) sampleCode[i] = 0x90;
-    EncodeBranch(loopCode, 0xE8, VC_MUSCLE_LOOP_CALL, (uintptr_t)&VcMuscleLoopStub);
-    PatchWrite patches[2] = {
-        {VC_MUSCLE_CALL, sampleCode, sizeof(sampleCode), 0},
-        {VC_MUSCLE_LOOP_CALL, loopCode, sizeof(loopCode), 0},
-    };
-    return WritePatches(patches, 2);
+    return HookMuscle(VC_MUSCLE_SITE, VC_MUSCLE_ORIGINAL, sizeof(VC_MUSCLE_ORIGINAL), VC_MUSCLE_CALL,
+                      (void*)&VcMuscleStub, VC_MUSCLE_LOOP_SITE, VC_MUSCLE_LOOP_ORIGINAL,
+                      sizeof(VC_MUSCLE_LOOP_ORIGINAL), VC_MUSCLE_LOOP_CALL);
+}
+
+// GTA III: код 0x56ABA2..0x56ABC3 (ветка машины игрока или обычной машины под газом;
+// ebx = cAudioManager, edi = cVehicleParams*, [esp+4] = частота):
+//   mov  ebp, [edi+0x10]          ; params.m_nIndex
+//   lea  edx, [ebp*8]
+//   sub  edx, ebp
+//   mov  eax, [edx*4+0x606204]    ; aVehicleSettings[i].m_nAccelerationSampleIndex
+//   mov  [ebx+0x1C], eax          ; <- 0x56ABB5, вставка 1
+//   mov  dword [ebx+0x18], 2
+//   mov  byte [ebx+0x20], 0       ; <- 0x56ABBF
+// На 0x56ABB5 есть переход с 0x56AB24, на 0x56ABBF - с 0x56AB0C и 0x56ABA0 (проверено
+// по дизассемблеру gta3.exe 1.0). Вставка 2:
+//   call 0x5672E0                 ; GetSampleLoopEndOffset
+//   mov  ecx, ebx                 ; <- 0x56AC3D
+//   mov  [ebx+0x3C], eax
+//   mov  dword [ebx+0x44], 6.0f
+static const uintptr_t III_MUSCLE_SITE = 0x56ABAE;
+static const uint8_t III_MUSCLE_ORIGINAL[] = {
+    0x8B, 0x04, 0x95, 0x04, 0x62, 0x60, 0x00,   // mov eax, [edx*4+0x606204]
+    0x89, 0x43, 0x1C,                           // mov [ebx+0x1C], eax
+    0xC7, 0x43, 0x18, 0x02, 0x00, 0x00, 0x00,   // mov dword ptr [ebx+0x18], 2
+    0xC6, 0x43, 0x20, 0x00,                     // mov byte ptr [ebx+0x20], 0
+};
+static const uintptr_t III_MUSCLE_CALL = 0x56ABB5;
+
+static const uintptr_t III_MUSCLE_LOOP_SITE = 0x56AC38;
+static const uint8_t III_MUSCLE_LOOP_ORIGINAL[] = {
+    0xE8, 0xA3, 0xC6, 0xFF, 0xFF,               // call 0x5672E0
+    0x89, 0xD9,                                 // mov ecx, ebx
+    0x89, 0x43, 0x3C,                           // mov [ebx+0x3C], eax
+    0xC7, 0x43, 0x44, 0x00, 0x00, 0xC0, 0x40,   // mov dword ptr [ebx+0x44], 6.0f
+};
+static const uintptr_t III_MUSCLE_LOOP_CALL = 0x56AC3D;
+
+static bool HookIIIMuscle() {
+    return HookMuscle(III_MUSCLE_SITE, III_MUSCLE_ORIGINAL, sizeof(III_MUSCLE_ORIGINAL), III_MUSCLE_CALL,
+                      (void*)&IIIMuscleStub, III_MUSCLE_LOOP_SITE, III_MUSCLE_LOOP_ORIGINAL,
+                      sizeof(III_MUSCLE_LOOP_ORIGINAL), III_MUSCLE_LOOP_CALL);
 }
 
 static bool IsVC10() {
@@ -1233,20 +1665,20 @@ static bool PatchVC() {
     g_stopChannel      = 0x5D6530;
     g_justEnteredCar   = 0x7838CD;
 
-    if (!g_flexible && g_cars && g_bikes) {
+    if (!g_flexible && g_cars && g_bikes && !g_haveExceptions) {
         static const uint8_t jmpShort[1] = { 0xEB }; // je -> jmp
         if (!WriteBytes(VC_JE, jmpShort, sizeof(jmpShort))) return false;
-    } else if (g_flexible || g_cars || g_bikes) {
+    } else if (g_flexible || g_cars || g_bikes || g_haveExceptions) {
         if (!WriteJmp(VC_CADDY_CHECK, (uintptr_t)&VcTypeStub, 11)) return false;
     }
-    if (g_flexible || (dpe_volume != 100 && (g_cars || g_bikes))) {
+    if (g_flexible || (dpe_volume != 100 && (g_cars || g_bikes || g_haveExceptions))) {
         g_volHooked = BytesEqual(VC_VOL_SITE, VC_VOL_ORIGINAL, sizeof(VC_VOL_ORIGINAL)) &&
                       WriteVolumeCall(VC_VOL_CALL, (void*)&VcVolStub);
         if (!g_volHooked) {
             LogWarning("Volume unavailable: could not install the engine volume hook");
         }
     }
-    if (g_flexible || (dpe_vc_muscle && g_cars)) {
+    if (g_flexible || (dpe_muscle && (g_cars || g_haveExceptions))) {
         g_muscleHooked = HookVcMuscle();
         if (!g_muscleHooked) {
             LogWarning("AltMuscleSound unavailable: could not install the engine sample hooks");
@@ -1291,7 +1723,8 @@ static const uintptr_t III_JNE = 0x56A6BF;
 
 // Гибкий вариант: "cmp eax, ebp; fldz x4; jne npc" (0x56A6B5..0x56A6C0, 12 байт)
 // заменяется на "jmp dpe_iii_stub" + 7 nop. Заглушка делает то же самое, но машину
-// игрока отправляет в ветку NPC, только если включено Cars. fldz флаги не меняет,
+// игрока отправляет в ветку NPC, только если включено Cars (для моделей из
+// ExceptionVehicles наоборот). Регистры она сохраняет, fldz флаги не меняет,
 // ветка NPC (0x56A6D3) флаги не читает, внутрь заменённых байт никто не прыгает
 // (проверено по дизассемблеру gta3.exe 1.0).
 extern "C" {
@@ -1309,8 +1742,20 @@ __asm__(
     "    fldz\n"
     "    cmpl   %ebp, %eax\n"            // FindPlayerVehicle() == veh ?
     "    jne    1f\n"                    // не машина игрока -> NPC
-    "    cmpb   $0, dpe_iii_cars\n"
-    "    jne    1f\n"                    // Cars=1 -> NPC
+    "    pushl  %eax\n"
+    "    movzbl dpe_iii_cars, %eax\n"   // 1 = NPC
+    "    pushl  %ecx\n"
+    "    movswl 0x5c(%ebp), %ecx\n"     // m_modelIndex
+    "    cmpl   $1024, %ecx\n"
+    "    jae    2f\n"
+    "    btl    %ecx, dpe_exceptions\n" // модель в ExceptionVehicles?
+    "    jnc    2f\n"
+    "    xorl   $1, %eax\n"              // наоборот
+    "2:\n"
+    "    popl   %ecx\n"
+    "    testl  %eax, %eax\n"
+    "    popl   %eax\n"                  // pop флаги не меняет
+    "    jne    1f\n"                    // Cars=1 (или исключение при Cars=0) -> NPC
     "    jmp    *dpe_iii_player\n"
     "1:\n"
     "    jmp    *dpe_iii_npc\n"
@@ -1370,17 +1815,23 @@ static bool PatchIII() {
     g_stopChannel       = 0x567BE0;
     g_justEnteredCar    = 0x6508C4;
 
-    if (g_flexible) {
+    if (g_flexible || g_haveExceptions) {
         if (!WriteJmp(III_SITE, (uintptr_t)&IIIBranchStub, 12)) return false;
     } else if (g_cars) {
         static const uint8_t jmpShort[1] = { 0xEB }; // jne -> jmp
         if (!WriteBytes(III_JNE, jmpShort, sizeof(jmpShort))) return false;
     }
-    if (g_flexible || (g_cars && dpe_volume != 100)) {
+    if (g_flexible || ((g_cars || g_haveExceptions) && dpe_volume != 100)) {
         g_volHooked = BytesEqual(III_VOL_SITE, III_VOL_ORIGINAL, sizeof(III_VOL_ORIGINAL)) &&
                       WriteVolumeCall(III_VOL_CALL, (void*)&IIIVolStub);
         if (!g_volHooked) {
             LogWarning("Volume unavailable: could not install the engine volume hook");
+        }
+    }
+    if (g_flexible || (dpe_muscle && (g_cars || g_haveExceptions))) {
+        g_muscleHooked = HookIIIMuscle();
+        if (!g_muscleHooked) {
+            LogWarning("AltMuscleSound unavailable: could not install the engine sample hooks");
         }
     }
     if (g_flexible || g_worldVolume != 100) {
@@ -1477,7 +1928,7 @@ static void LogPatched(const char* game, bool ok, bool reloadHooked) {
     LStr(l, ok ? ", engine patch OK" : ", engine patch FAILED");
     LStr(l, ", world hook: "); LStr(l, g_worldHooked ? "yes" : "no");
     LStr(l, ", volume hook: "); LStr(l, g_volHooked ? "yes" : "no");
-    if (g_hasBikes) { // только VC
+    if (!g_isSA) {
         LStr(l, ", muscle hook: "); LStr(l, g_muscleHooked ? "yes" : "no");
     }
     LStr(l, ", reload hook: "); LStr(l, reloadHooked ? "on" : "off");
@@ -1494,9 +1945,9 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     g_isSA = IsSA10US();
     const bool isVC = !g_isSA && IsVC10();
     const bool isIII = !g_isSA && !isVC && IsIII10();
-    if (g_isSA) g_gameIniSection = L"SA";
-    else if (isVC) g_gameIniSection = L"VC";
-    else if (isIII) g_gameIniSection = L"III";
+    if (g_isSA)       { g_gameIniSection = L"SA"; }
+    else if (isVC)    { g_gameIniSection = L"VC";  g_muscleDefaultCars = MUSCLE_CARS_VC; }
+    else if (isIII)   { g_gameIniSection = L"III"; g_muscleDefaultCars = MUSCLE_CARS_III; }
     LoadConfig(hinst);
 
     // Клавиша читается из CPad::NewKeyState игры: там есть только F1..F12, буквы и цифры.
