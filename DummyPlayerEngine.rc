@@ -3,8 +3,8 @@
 // Это обычная информация о программе, какую добавляет любой компилятор.
 
 1 VERSIONINFO
-FILEVERSION    1,6,0,0
-PRODUCTVERSION 1,6,0,0
+FILEVERSION    1,7,0,0
+PRODUCTVERSION 1,7,0,0
 FILEOS         0x40004L   // VOS_NT_WINDOWS32
 FILETYPE       0x2L       // VFT_DLL
 {
@@ -14,12 +14,12 @@ FILETYPE       0x2L       // VFT_DLL
         {
             VALUE "CompanyName",      "grafingl"
             VALUE "FileDescription",  "DummyPlayerEngine - NPC-style engine sound for GTA III, Vice City and San Andreas"
-            VALUE "FileVersion",      "1.6.0.0"
+            VALUE "FileVersion",      "1.7.0.0"
             VALUE "InternalName",     "DummyPlayerEngine"
             VALUE "LegalCopyright",   "Copyright (c) 2026 grafingl. MIT License"
             VALUE "OriginalFilename", "DummyPlayerEngine.asi"
             VALUE "ProductName",      "DummyPlayerEngine"
-            VALUE "ProductVersion",   "1.6.0.0"
+            VALUE "ProductVersion",   "1.7.0.0"
             VALUE "Comments",         "Open-source GTA audio mod. Source: https://github.com/grafingl/DummyPlayerEngine"
         }
     }

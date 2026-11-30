@@ -16,6 +16,9 @@
 // 1 = звук как у NPC, 0 = обычный звук игрока. Без файла всё включено.
 //   ExceptionVehicles=  номера моделей, для которых Cars, Bikes и Quads работают наоборот:
 //               при 1 у них обычный звук игрока, при 0 звук NPC. Пусто = исключений нет.
+//   CruiseControlOnly=0  только SA: 1 = звук NPC только пока работает круиз-контроль
+//               CLEO-скрипта CJ Pushes Pedal или Vehicle Cruise Control (Chasity),
+//               в остальное время звук игрока. См. раздел "Круиз-контроль" ниже.
 //   Volume=100  громкость NPC-звука двигателя игрока в процентах.
 //               100 = как у NPC. В III и VC итог ограничен максимумом игры (127).
 //   WorldVolume=100  громкость остальных звуков мира, пока игрок в транспорте, в процентах
@@ -27,6 +30,10 @@
 //               из двигателя игрока, зацикленный, с высотой по скорости и передаче,
 //               как у NPC. Без строки AltMuscleSound включено.
 //               Если звуки игры заменены, петля в записи разгона ищется автоматически.
+//   SAEngineSound=1  только III и VC: NPC-звук двигателя машины игрока устроен как у NPC
+//               в San Andreas: петли холостых и оборотов плавно сменяют друг друга,
+//               высота растёт со скоростью, без передач. 0 = как у NPC в этой игре.
+//               Без строки включено. См. раздел "Двигатель NPC как в San Andreas".
 //   ReloadKey=F7  клавиша, по которой ini перечитывается прямо в игре (F1..F12, буква,
 //               цифра или их код клавиши Windows, например 118 или 0x76 = F7).
 //               0 = выключено. Клавиша читается из состояния клавиатуры игры, как
@@ -252,7 +259,10 @@ extern "C" {
     uint8_t dpe_vc_bikes __asm__("dpe_vc_bikes") = 1;
     uint8_t dpe_iii_cars __asm__("dpe_iii_cars") = 1;
     uint8_t dpe_muscle   __asm__("dpe_muscle")   = 1; // AltMuscleSound=1 (III и VC)
+    uint8_t dpe_saengine __asm__("dpe_saengine") = 1; // SAEngineSound=1 (III и VC)
 }
+static bool g_saEngineHooked = false; // стоит вставка SAEngineSound (для журнала)
+static void ResetSaEngine();
 
 // Маслкары (III и VC): модели, которым под газом ставится звук разгона игрока. Список
 // по умолчанию свой у каждой игры (задаётся в DllMain). См. разделы GTA III и Vice City.
@@ -274,6 +284,7 @@ extern "C" {
     uint8_t dpe_exceptions[MUSCLE_MAX_MODEL / 8] __asm__("dpe_exceptions") = {};
 }
 static bool g_haveExceptions = false; // список не пустой
+static bool g_cruiseOnly = false;     // CruiseControlOnly=1 (только SA)
 
 static bool IsExceptionModel(uint32_t model) {
     return model < MUSCLE_MAX_MODEL && (dpe_exceptions[model >> 3] & (1u << (model & 7)));
@@ -613,6 +624,7 @@ static void LoadSettings(bool reloading = false) {
     }
     g_haveExceptions = anyException;
     g_enabled = enabled;
+    g_cruiseOnly = enabled && g_isSA && ReadSetting(L"CruiseControlOnly", 0) != 0;
     g_cars = cars;
     g_bikes = bikes;
     g_quads = quads;
@@ -628,6 +640,11 @@ static void LoadSettings(bool reloading = false) {
     ParseModelList(list, g_muscleModels);
     g_muscleLogged = 0;
     dpe_muscle = enabled && ReadSetting(L"AltMuscleSound", 1) != 0 ? 1 : 0;
+
+    // Двигатель NPC как в SA (читают только III и VC). Без строки включено.
+    // Состояние двигателя сбрасывается: при перечитывании он начнёт с чистого листа.
+    dpe_saengine = enabled && ReadSetting(L"SAEngineSound", 1) != 0 ? 1 : 0;
+    ResetSaEngine();
 
     g_saVolumeDb = PercentToDb(dpe_volume);
     g_saWorldDb  = PercentToDb(g_worldVolume);
@@ -694,6 +711,9 @@ static void LogSettings(const char* prefix) {
     LStr(l, " WorldVolume="); LInt(l, (int)g_worldVolume);
     if (!g_isSA) {                                   // только III и VC
         LStr(l, " AltMuscleSound="); LInt(l, dpe_muscle);
+        LStr(l, " SAEngineSound=");  LInt(l, dpe_saengine);
+    } else {
+        LStr(l, " CruiseControlOnly="); LInt(l, g_cruiseOnly);
     }
     LStr(l, " ExceptionVehicles=");
     bool first = true;
@@ -947,10 +967,18 @@ static const uintptr_t SA_PROCESS_VEHICLE_E = 0x502280; // CAEVehicleAudioEntity
 
 enum : int32_t { SA_VEHICLE_TYPE_QUAD = 2, SA_VEHICLE_TYPE_BIKE = 9 };
 
+// tVehicleParams (начало)
 struct SaVehicleParams {
-    int32_t SpecificVehicleType; // eVehicleType (подтип)
-    int32_t BaseVehicleType; // eVehicleType
+    int32_t        SpecificVehicleType;   // +0x00 eVehicleType (подтип)
+    int32_t        BaseVehicleType;       // +0x04 eVehicleType
+    uint8_t        IsDistCalculated;      // +0x08
+    float          DistSq;                // +0x0C
+    uint8_t*       Vehicle;               // +0x10 CVehicle*
+    const uint8_t* Transmission;          // +0x14 cTransmission* (может быть nullptr)
+    uint32_t       ModelIndexMinusOffset; // +0x18
+    float          Speed;                 // +0x1C скорость вдоль машины
 };
+static_assert(__builtin_offsetof(SaVehicleParams, Speed) == 0x1C, "tVehicleParams layout");
 
 typedef void(__thiscall* SaEngineFn)(void* self, SaVehicleParams* vp);
 typedef void(__thiscall* SaEntityFn)(void* self);
@@ -967,9 +995,171 @@ typedef void(__thiscall* SaEntityFn)(void* self);
 static const uintptr_t SA_JUST_GOT_IN  = 0x4F5700; // CAEVehicleAudioEntity::JustGotInVehicleAsDriver
 static const uintptr_t SA_JUST_GOT_OUT = 0x4FCF40; // CAEVehicleAudioEntity::JustGotOutOfVehicleAsDriver
 
+// ---------- Круиз-контроль (CruiseControlOnly, San Andreas) ----------
+//
+// При CruiseControlOnly=1 звук NPC включается, только пока работает круиз-контроль
+// одного из CLEO-скриптов ниже, иначе звук игрока. Скрипты CLEO 4 стоят в общем списке
+// скриптов игры (CTheScripts::pActiveScripts, 0xA8B42C; CRunningScript: +0 следующий,
+// +8 имя, +0x10 начало кода, +0x14 текущая команда, +0x3C локальные переменные 0@..31@).
+// Скрипты main.scm (код в CTheScripts::ScriptSpace) пропускаются. Каждый скрипт CLEO один
+// раз опознаётся по своему коду, дальше берётся из кэша.
+//   CJ Pushes Pedal (vladvo, на основе Cruise Control: Reloaded от Silent): имя CJPP.
+//     Флага "включено" нет: после клавиши скрипт уходит в цикл, где сам жмёт газ (пишет
+//     в CPad кнопку газа). Цикл начинается с вызова CPad::GetPad (0AA7 0x53FB70) и
+//     кончается выгрузкой текстур (0391; 03F0 0). Круиз включён, пока текущая команда
+//     скрипта между ними.
+//   Vehicle Cruise Control (Chasity): без имени, в тексте "Made By Chasity" и команда
+//     0@ = 1. Круиз включён, пока 0@ = 1. Скорость он держит толчком вперёд
+//     (SET_CAR_FORWARD_SPEED), газ при этом не нажат.
+
+static const uintptr_t SA_ACTIVE_SCRIPTS = 0xA8B42C; // CTheScripts::pActiveScripts
+static const uintptr_t SA_SCRIPT_SPACE   = 0xA49960; // CTheScripts::ScriptSpace
+static const uint32_t  SA_SCRIPT_SPACE_SIZE = 200000 + 69000; // main.scm + миссия
+static const uint32_t  SA_CRUISE_SCAN    = 0x4000;   // сколько байт кода просматривать
+
+enum : uint8_t { CRUISE_NONE = 0, CRUISE_CJPP, CRUISE_CHASITY };
+
+struct SaCruiseScript {
+    const uint8_t* script;  // CRunningScript (только для сравнения)
+    const uint8_t* code;    // начало кода
+    uint32_t       check;   // сумма первых байт кода: тот же ли это скрипт
+    uint8_t        kind;
+    uint32_t       from, to; // CJPP: участок кода круиза
+};
+static SaCruiseScript g_saCruise[16];
+static uint32_t g_saCruiseNext = 0;
+static uint8_t  g_saCruiseLogged = 0; // какие скрипты уже записаны в журнал (биты)
+
+static int32_t FindBytes(const uint8_t* p, uint32_t n, const uint8_t* what, uint32_t len, uint32_t from = 0) {
+    for (uint32_t i = from; i + len <= n; ++i) {
+        uint32_t k = 0;
+        while (k < len && p[i + k] == what[k]) ++k;
+        if (k == len) return (int32_t)i;
+    }
+    return -1;
+}
+
+static uint32_t CodeCheck(const uint8_t* code) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 32; ++i) h = (h ^ code[i]) * 16777619u;
+    return h;
+}
+
+static void SaClassifyScript(const uint8_t* script, const uint8_t* code, SaCruiseScript* e) {
+    e->script = script;
+    e->code = code;
+    e->check = CodeCheck(code);
+    e->kind = CRUISE_NONE;
+    uint32_t n = SA_CRUISE_SCAN;
+    while (n >= 0x400 && !IsReadable((uintptr_t)code, n)) n /= 2;
+    if (n < 0x400) {
+        return;
+    }
+    char name[9];
+    for (int i = 0; i < 8; ++i) {
+        const char c = (char)script[8 + i];
+        name[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    name[8] = 0;
+    static const uint8_t getPad[]   = { 0xA7, 0x0A, 0x01, 0x70, 0xFB, 0x53, 0x00 }; // 0AA7 0x53FB70
+    static const uint8_t cleanup[]  = { 0x91, 0x03, 0xF0, 0x03, 0x04, 0x00 };       // 0391; 03F0 0
+    static const uint8_t chasity[]  = { 'M', 'a', 'd', 'e', ' ', 'B', 'y', ' ', 'C', 'h', 'a', 's', 'i', 't', 'y' };
+    static const uint8_t setOn[]    = { 0x06, 0x00, 0x03, 0x00, 0x00, 0x04, 0x01 }; // 0006 0@ = 1
+    if (name[0] == 'c' && name[1] == 'j' && name[2] == 'p' && name[3] == 'p' && name[4] == 0) {
+        const int32_t a = FindBytes(code, n, getPad, sizeof(getPad));
+        const int32_t b = a < 0 ? -1 : FindBytes(code, n, cleanup, sizeof(cleanup), (uint32_t)a);
+        if (b > a) {
+            e->kind = CRUISE_CJPP;
+            e->from = (uint32_t)a;
+            e->to = (uint32_t)b;
+        }
+    } else if (FindBytes(code, n, chasity, sizeof(chasity)) >= 0 && FindBytes(code, n, setOn, sizeof(setOn)) >= 0) {
+        e->kind = CRUISE_CHASITY;
+    }
+    if (e->kind != CRUISE_NONE && !(g_saCruiseLogged & (1u << e->kind))) {
+        g_saCruiseLogged |= (uint8_t)(1u << e->kind);
+        LogLine l; l.n = 0;
+        LStr(l, e->kind == CRUISE_CJPP ? "cruise: found CJ Pushes Pedal (CJPP)"
+                                       : "cruise: found Vehicle Cruise Control by Chasity");
+        LogWrite(l);
+    }
+}
+
+// Работает ли сейчас круиз-контроль одного из известных скриптов.
+static bool SaCruiseActive() {
+    const uint8_t* s = *(const uint8_t* const*)SA_ACTIVE_SCRIPTS;
+    for (int guard = 0; s && guard < 1024; ++guard, s = *(const uint8_t* const*)s) {
+        const uint8_t* code = *(const uint8_t* const*)(s + 0x10);
+        if (!code || ((uintptr_t)code >= SA_SCRIPT_SPACE && (uintptr_t)code < SA_SCRIPT_SPACE + SA_SCRIPT_SPACE_SIZE)) {
+            continue;                                // скрипт main.scm
+        }
+        SaCruiseScript* e = nullptr;
+        for (uint32_t i = 0; i < 16; ++i) {
+            if (g_saCruise[i].script == s && g_saCruise[i].code == code) {
+                e = &g_saCruise[i];
+                break;
+            }
+        }
+        if (e && e->check != CodeCheck(code)) {
+            e = nullptr;                             // на этом месте уже другой скрипт
+        }
+        if (!e) {
+            if (!IsReadable((uintptr_t)code, 32)) continue;
+            e = &g_saCruise[g_saCruiseNext];
+            g_saCruiseNext = (g_saCruiseNext + 1) % 16;
+            SaClassifyScript(s, code, e);
+        }
+        if (e->kind == CRUISE_CJPP) {
+            const uintptr_t ip = *(const uintptr_t*)(s + 0x14) - (uintptr_t)code;
+            if (ip >= e->from && ip < e->to) return true;
+        } else if (e->kind == CRUISE_CHASITY) {
+            if (*(const int32_t*)(s + 0x3C) == 1) return true;   // 0@
+        }
+    }
+    return false;
+}
+
 static void* g_saLastSelf = nullptr; // только для сравнения, не разыменовывается
 static bool  g_saLastNpc  = false;
 static void* g_saPlayerDummySelf = nullptr; // машина игрока, пока для неё работает NPC-двигатель
+
+static const uintptr_t SA_DUMMY_TRANSITION = 0x4FCA10; // CAEVehicleAudioEntity::ProcessDummyStateTransition
+typedef void(__thiscall* SaDummyTransitionFn)(void* self, int32_t state, float ratio, SaVehicleParams* vp);
+enum : uint8_t { SA_STATE_CAR_OFF = 0, SA_STATE_DUMMY_ID = 1, SA_STATE_DUMMY_CRZ = 2, SA_STATE_RESTART = 10 };
+
+// Смена режима на ходу без звука запуска двигателя. JustGotIn ставит CAR_OFF, и из него
+// оба двигателя играют AE_START_ENGINE, поэтому:
+//   игрок -> NPC: JustGotOut (из PLAYER_ID оставляет холостые и ставит DUMMY_ID, иначе
+//     глушит звуки и ставит NUM_STATES), затем JustGotIn, затем состояние возвращается к
+//     тому, что поставил JustGotOut: из DUMMY_ID и NUM_STATES двигатель NPC продолжает
+//     без стартера;
+//   NPC -> игрок: из DUMMY_CRZ или NUM_STATES двигатель NPC сначала переводится в
+//     DUMMY_ID (запускаются холостые), затем JustGotIn, как при посадке в машину на
+//     холостых: холостые остаются, состояние PLAYER_ID, стартера нет.
+static void SaSwitchEngine(uint8_t* self, bool toNpc, SaVehicleParams* vp) {
+    uint8_t& state = self[0xA9];
+    if (toNpc) {
+        ((SaEntityFn)SA_JUST_GOT_OUT)(self);
+        const uint8_t after = state;
+        ((SaEntityFn)SA_JUST_GOT_IN)(self);
+        if (after == SA_STATE_DUMMY_ID || after == SA_STATE_RESTART) {
+            state = after;
+        }
+        return;
+    }
+    const uint8_t* veh = *(uint8_t* const*)(self + 4);
+    if ((state == SA_STATE_DUMMY_CRZ || state == SA_STATE_RESTART) && veh && (veh[0x428] & 0x10)) {
+        float ratio = 0.0f;
+        if (vp->Transmission) {
+            const float maxVel = *(const float*)(vp->Transmission + 0x58);
+            ratio = maxVel != 0.0f ? vp->Speed / maxVel : 0.0f;
+            ratio = ratio < 0.0f ? -ratio : ratio;
+            ratio = ratio > 1.0f ? 1.0f : ratio;
+        }
+        ((SaDummyTransitionFn)SA_DUMMY_TRANSITION)(self, SA_STATE_DUMMY_ID, ratio, vp);
+    }
+    ((SaEntityFn)SA_JUST_GOT_IN)(self);
+}
 
 static void __fastcall SaEngineHook(void* self, void* /*edx*/, SaVehicleParams* vp) {
     // CQuadBike наследует базовый тип автомобиля и задаёт подтип QUAD.
@@ -982,12 +1172,12 @@ static void __fastcall SaEngineHook(void* self, void* /*edx*/, SaVehicleParams* 
             npc = !npc;                     // ExceptionVehicles: наоборот
         }
     }
-    if (g_flexible) {
+    if (npc && g_cruiseOnly) {
+        npc = SaCruiseActive();             // CruiseControlOnly: звук NPC только на круизе
+    }
+    if (g_flexible || g_cruiseOnly) {
         if (self == g_saLastSelf && npc != g_saLastNpc) {
-            if (npc) {
-                ((SaEntityFn)SA_JUST_GOT_OUT)(self);
-            }
-            ((SaEntityFn)SA_JUST_GOT_IN)(self);
+            SaSwitchEngine((uint8_t*)self, npc, vp);
         }
         g_saLastSelf = self;
         g_saLastNpc  = npc;
@@ -1018,7 +1208,6 @@ static void __fastcall SaEngineHook(void* self, void* /*edx*/, SaVehicleParams* 
 
 static const uintptr_t SA_DUMMY_IDLE_VOL      = 0x4F51F0;
 static const uintptr_t SA_DUMMY_REV_VOL       = 0x4F53D0;
-static const uintptr_t SA_DUMMY_TRANSITION    = 0x4FCA10;
 static const uintptr_t SA_DUMMY_TRANSITION_E  = 0x4FCF3C;
 static const uintptr_t SA_CALC_VOLUME         = 0x4EFA10; // CAESound::CalculateVolume
 static const uintptr_t SA_CALC_VOLUME_CALL    = 0x4F041A; // в CAESoundManager::Service
@@ -1142,8 +1331,8 @@ static bool IsSA10US() {
 }
 
 static bool PatchSA() {
-    // Volume и ExceptionVehicles работают через обёртку
-    const bool needWrapper = g_flexible || dpe_volume != 100 || g_haveExceptions;
+    // Volume, ExceptionVehicles и CruiseControlOnly работают через обёртку
+    const bool needWrapper = g_flexible || dpe_volume != 100 || g_haveExceptions || g_cruiseOnly;
     if (needWrapper || g_cars || g_bikes || g_quads) {
         // ProcessVehicle вызывает двигатель игрока из веток AE_CAR и AE_BIKE.
         const uintptr_t hook = !needWrapper && g_cars && g_bikes && g_quads
@@ -1460,6 +1649,42 @@ extern "C" {
     uint32_t dpe_muscle_end    __asm__("dpe_muscle_end")    = 0;
 }
 
+// Запись разгона и петля в ней для машины игрока veh, если у неё альтернативный звук
+// маслкара (AltMuscleSound и модель из AltMuscleSoundCars). Иначе nullptr.
+// sample - номер записи, entry - её строка в cSampleManager::m_aSamples
+// (смещение, размер, частота, ...). Нужна и ветке NPC, и звуку как в SA.
+static const AccelLoop* MuscleLoopFor(const MuscleGame& g, const uint8_t* veh, const uint8_t* params,
+                                      uint32_t* sampleOut, const uint32_t** entryOut) {
+    const uint32_t model = *(const uint16_t*)(veh + 0x5C);
+    if (!dpe_muscle || !IsMuscleModel(model)) {
+        return nullptr;
+    }
+    const uint32_t index = *(const uint32_t*)(params + g.paramsIndex);
+    if (index >= g.settingsCount) {
+        return nullptr;
+    }
+    const uint32_t bank = *(const uint8_t*)(g.settings + index * 28 + 4);
+    if (bank < g.bankFirst || bank > g.bankLast) {
+        return nullptr;                           // только банки автомобильных двигателей
+    }
+    const uint32_t sample = g.sampleFirst + 3 * (bank - g.bankFirst);
+    const uint32_t* entry = (const uint32_t*)(g.sampleTable + sample * 20);
+    const AccelLoop* loop = GetAccelLoop(g, bank, entry);
+    if (!loop && !*(const uint8_t*)g.bankLoaded) {
+        return nullptr;                           // звуки ещё не загружены
+    }
+    if (g_muscleLogged != model) {                // по строке на модель
+        g_muscleLogged = model;
+        LogMuscle(model, bank, sample, entry, loop);
+    }
+    if (!loop || entry[2] < 4000 || entry[2] > 96000) {
+        return nullptr;
+    }
+    *sampleOut = sample;
+    *entryOut = entry;
+    return loop;
+}
+
 // regs: регистры после pushal (edi, esi, ebp, esp, ebx, edx, ecx, eax), дальше адрес
 // возврата заглушки и стек вызывающей функции.
 static void MuscleSample(const MuscleGame& g, uint32_t* regs) {
@@ -1469,29 +1694,10 @@ static void MuscleSample(const MuscleGame& g, uint32_t* regs) {
     if (!veh || veh != ((FindPlayerVehicleFn)g.findPlayerVehicle)()) {
         return;                                   // только машина игрока
     }
-    const uint32_t model = *(const uint16_t*)(veh + 0x5C);
-    if (!IsMuscleModel(model)) {
-        return;
-    }
-    const uint32_t index = *(const uint32_t*)(params + g.paramsIndex);
-    if (index >= g.settingsCount) {
-        return;
-    }
-    const uint32_t bank = *(const uint8_t*)(g.settings + index * 28 + 4);
-    if (bank < g.bankFirst || bank > g.bankLast) {
-        return;                                   // только банки автомобильных двигателей
-    }
-    const uint32_t sample = g.sampleFirst + 3 * (bank - g.bankFirst);
-    const uint32_t* entry = (const uint32_t*)(g.sampleTable + sample * 20);
-    const AccelLoop* loop = GetAccelLoop(g, bank, entry);
-    if (!loop && !*(const uint8_t*)g.bankLoaded) {
-        return;                                   // звуки ещё не загружены
-    }
-    if (g_muscleLogged != model) {                // по строке на модель
-        g_muscleLogged = model;
-        LogMuscle(model, bank, sample, entry, loop);
-    }
-    if (!loop || entry[2] < 4000 || entry[2] > 96000) {
+    uint32_t sample;
+    const uint32_t* entry;
+    const AccelLoop* loop = MuscleLoopFor(g, veh, params, &sample, &entry);
+    if (!loop) {
         return;
     }
     int32_t freq = 19845 + ((int32_t)regs[g.freqReg] - 15200) * 677 / 1000;
@@ -1649,6 +1855,361 @@ static bool HookIIIMuscle() {
                       sizeof(III_MUSCLE_LOOP_ORIGINAL), III_MUSCLE_LOOP_CALL);
 }
 
+// ---------- Двигатель NPC как в San Andreas (SAEngineSound, GTA III и VC) ----------
+//
+// В III и VC у машины NPC две петли: холостые (своя у банка двигателя, сэмпл
+// idleFirst + банк, счётчик 0x34) и обороты (aVehicleSettings[i].m_nAccelerationSampleIndex,
+// счётчик 2). Играет всегда одна: почти без газа холостые, под газом обороты, и игра
+// переключает их резко. Высота оборотов зависит от передачи.
+//
+// В SA NPC-двигатель устроен иначе (CAEVehicleAudioEntity, gta_sa.exe 1.0 US):
+//   ProcessDummyVehicleEngine (0x501480):
+//     обороты r = |скорость| / максимальная скорость (tTransmission +0x58), 0..1, без передач;
+//     состояние: холостые (DUMMY_ID), пока r < 0.2; крейсер (DUMMY_CRZ) с r >= 0.2;
+//     из крейсера обратно в холостые, когда r < 0.15.
+//   ProcessDummyStateTransition (0x4FCA10), каждый кадр:
+//     ID -> ID:   fadeA, fadeB += 0.1; холостые с fadeA, обороты с fadeB, при fadeB >= 0.99
+//                 обороты останавливаются;
+//     ID -> CRZ:  fadeA = fadeB = 0, запускаются обороты;
+//     CRZ -> CRZ: fadeA, fadeB += 0.05; обороты с fadeA, холостые с fadeB, при fadeB >= 0.99
+//                 холостые останавливаются;
+//     CRZ -> ID:  fadeA = fadeB = 0, запускаются холостые;
+//     из выключенного: fadeA = fadeB = 1, сразу нужная петля.
+//   Громкость (дБ) и высота (множитель частоты записи), функции берут новое состояние:
+//     GetVolumeForDummyIdle (0x4F51F0) = -3 + 3 * clamp(r / 0.2) + затухание
+//     GetFreqForDummyIdle   (0x4F5310) = (0.85 + 0.35 * clamp(r / 0.2)) * сдвиг
+//     GetVolumeForDummyRev  (0x4F53D0) = -4.5 + 4.5 * clamp((r - 0.15) / 0.85) + затухание
+//     GetFreqForDummyRev    (0x4F54F0) = (0.9 + 0.6 * clamp((r - 0.15) / 0.85)) * сдвиг
+//     В ID: холостые +10 * lg(fade) дБ (при fade > 0.99 ровно 0), обороты +10 * lg(1 - fade).
+//     В CRZ: кусочно-линейные кривые по fade (CAEAudioUtility::GetPiecewiseLinear, таблицы
+//     0x8CC0C4, 0x8CC0EC, 0x8CC114, 0x8CC13C): холостые держатся до 0.5 и затихают к 1.0,
+//     их высота опускается до 0.85; обороты молчат до 0.3 и набирают громкость к 0.7, их
+//     высота поднимается до 1.2 к 0.7 и возвращается к 1.0 к 0.85 (рык при трогании).
+//     Диапазоны 3 и 4.5 дБ, 0.35 и 0.6 - статические переменные игры, их считают
+//     инициализаторы 0x84CE30..0x84CE90.
+//
+// Мод повторяет это для машины игрока в ветке NPC. Вызов AddSampleToRequestedQueue в конце
+// ветки (0x5F29A2 в VC, 0x56AC63 в III) заменяется вызовом заглушки. Для машины игрока она
+// ставит в очередь обе петли сама: остальные поля m_sQueueSample (банк 0, не 2D, дистанция,
+// приоритет, реверберация) игра к этому месту уже заполнила, мод меняет только сэмпл,
+// счётчик, частоту, громкость и точки петли. Для остальных машин вызывается оригинал.
+//   Частота: 22050 Гц * множитель SA (ветка NPC тоже считает частоту в герцах, от 22050 у
+//   холостых), плюс тот же разброс по номеру объекта (100 * номер % 1000), и пополам для
+//   двух сэмплов, которые игра тоже делит пополам. У маслкара (AltMuscleSound) петля
+//   оборотов - зацикленная запись разгона, на частоте записи * множитель SA.
+//   Громкость: 0 дБ = максимум ветки NPC (VC 90, III 120), дальше Volume, не больше 127.
+//   Шаг затухания SA рассчитан на кадр при 30 к/с; мод умножает его на
+//   CTimer::ms_fTimeStep * 30 / 50, чтобы переходы занимали то же время при любом FPS.
+
+struct SaEngineGame {
+    uintptr_t findPlayerVehicle;
+    uint32_t  paramsVehicle, paramsTransmission, paramsIndex, paramsVelocity; // cVehicleParams
+    uintptr_t settings;        // aVehicleSettings, шаг 28: +0 петля оборотов, +4 банк
+    uint32_t  settingsCount;
+    uint32_t  idleFirst;       // петля холостых = idleFirst + банк
+    uint32_t  halfRate[2];     // у этих сэмплов игра делит частоту пополам
+    uint32_t  caddyModel;      // гольф-кар звучит по-своему, не трогаем
+    uint32_t  drownFlag;       // байт машины, бит 0: громкость / 4 (только VC), 0 = нет
+    float     refVolume;       // громкость 0 дБ
+    uintptr_t computeVolume;   // cAudioManager::ComputeVolume
+    uintptr_t loopStart;       // cSampleManager::GetSampleLoopStartOffset
+    uintptr_t loopEnd;         // cSampleManager::GetSampleLoopEndOffset
+    uintptr_t sampleManager;
+    uintptr_t queue;           // cAudioManager::AddSampleToRequestedQueue
+    uintptr_t timeStep;        // CTimer::ms_fTimeStep (1.0 = 1/50 с)
+    uintptr_t timeMs;          // CTimer::m_snTimeInMilliseconds
+    const MuscleGame* muscle;
+};
+
+static const SaEngineGame VC_SA_ENGINE = {
+    0x4BC1E0, 0xC, 0x10, 0x14, 0x18, 0x6AD1A0, 107, 0x11C, { 0x124, 0x110 }, 0xBB, 0x1FD, 90.0f,
+    0x5F7A20, 0x5D6EC0, 0x5D6EA0, 0x983B90, 0x5F7560, 0x975424, 0x974B2C, &VC_MUSCLE,
+};
+static const SaEngineGame III_SA_ENGINE = {
+    0x4A10C0, 0x8, 0xC, 0x10, 0x14, 0x606204, 61, 0x125, { 0x12B, 0x121 }, 0xFFFFFFFF, 0, 120.0f,
+    0x57ABB0, 0x5672C0, 0x5672E0, 0x7341E0, 0x57B070, 0x8E2CB4, 0x885B48, &III_MUSCLE,
+};
+
+static float SaClamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+// 10^(db / 20) для -20..0 дБ: 2^x, x = db * log2(10) / 20 в [-1, 0], где работает f2xm1.
+static float SaDbToAmp(float db) {
+    float x = db * 0.16609640f;
+    if (x < -1.0f) x = -1.0f;
+    if (x > 0.0f)  x = 0.0f;
+    __asm__("f2xm1" : "+t"(x));
+    return x + 1.0f;
+}
+
+static float SaSqrt(float v) {
+    if (!(v > 0.0f)) return 0.0f;
+    __asm__("fsqrt" : "+t"(v));
+    return v;
+}
+
+// CAEAudioUtility::GetPiecewiseLinear (0x4D9D90), 5 точек
+struct SaPoint { float x, y; };
+static float SaPiecewise(float x, const SaPoint* p) {
+    if (x <= p[0].x) return p[0].y;
+    for (int i = 1; i < 5; ++i) {
+        if (x < p[i].x) {
+            return p[i - 1].y + (x - p[i - 1].x) * (p[i].y - p[i - 1].y) / (p[i].x - p[i - 1].x);
+        }
+    }
+    return p[4].y;
+}
+static const SaPoint SA_IDLE_VOL_CRZ[5]  = { {0.0f, 1.0f}, {0.3f, 1.0f}, {0.5f, 1.0f},   {0.7f, 0.707f}, {1.0001f, 0.0f} };
+static const SaPoint SA_IDLE_FREQ_CRZ[5] = { {0.0f, 1.0f}, {0.3f, 1.0f}, {0.5f, 0.85f},  {0.7f, 0.85f},  {1.0001f, 0.85f} };
+static const SaPoint SA_REV_VOL_CRZ[5]   = { {0.0f, 0.0f}, {0.3f, 0.0f}, {0.5f, 0.707f}, {0.7f, 1.0f},   {1.0001f, 1.0f} };
+static const SaPoint SA_REV_FREQ_CRZ[5]  = { {0.0f, 1.0f}, {0.5f, 1.0f}, {0.7f, 1.2f},   {0.85f, 1.0f},  {1.0001f, 1.0f} };
+
+enum { SAE_OFF = 0, SAE_IDLE = 1, SAE_CRUISE = 2 };
+
+struct SaEngineState {
+    const uint8_t* veh;  // только для сравнения
+    int32_t lastMs;
+    uint8_t state;
+    float   fadeA, fadeB;
+};
+static SaEngineState g_saEngine;
+
+static void ResetSaEngine() {
+    g_saEngine.veh = nullptr;
+    g_saEngine.state = SAE_OFF;
+}
+
+struct SaLayer {
+    bool  on;
+    float amp;   // 1 = 0 дБ
+    float freq;  // множитель частоты записи
+};
+
+// GetVolumeForDummyIdle + GetFreqForDummyIdle
+static void SaIdle(SaLayer& l, float r, float fade, uint8_t state) {
+    const float k = SaClamp01(r / 0.2f);
+    float amp = SaDbToAmp(-3.0f + 3.0f * k);
+    float freq = 0.85f + 0.35f * k;
+    if (state == SAE_CRUISE) {
+        amp *= SaPiecewise(fade, SA_IDLE_VOL_CRZ);
+        freq *= SaPiecewise(fade, SA_IDLE_FREQ_CRZ);
+    } else if (fade <= 0.99f) {
+        amp *= SaSqrt(fade);                      // +10 * lg(fade) дБ
+    }
+    l.on = true;
+    l.amp = amp;
+    l.freq = freq;
+}
+
+// GetVolumeForDummyRev + GetFreqForDummyRev
+static void SaRev(SaLayer& l, float r, float fade, uint8_t state) {
+    const float k = SaClamp01((r - 0.15f) / 0.85f);
+    float amp = SaDbToAmp(-4.5f + 4.5f * k);
+    float freq = 0.9f + 0.6f * k;
+    if (state == SAE_CRUISE) {
+        if (fade <= 0.99f) {
+            amp *= SaPiecewise(fade, SA_REV_VOL_CRZ);
+            freq *= SaPiecewise(fade, SA_REV_FREQ_CRZ);
+        }
+    } else {
+        amp *= SaSqrt(1.0f - fade);               // +10 * lg(1 - fade) дБ
+    }
+    l.on = true;
+    l.amp = amp;
+    l.freq = freq;
+}
+
+// Один кадр ProcessDummyVehicleEngine + ProcessDummyStateTransition.
+// step - сколько кадров SA (30 к/с) прошло.
+static void SaEngineStep(float r, float step, SaLayer& idle, SaLayer& rev) {
+    SaEngineState& s = g_saEngine;
+    const bool cruise = s.state == SAE_CRUISE ? r >= 0.15f : r >= 0.2f;
+    const uint8_t next = cruise ? SAE_CRUISE : SAE_IDLE;
+    idle.on = rev.on = false;
+    if (s.state == SAE_OFF) {
+        s.state = next;
+        s.fadeA = s.fadeB = 1.0f;
+        if (next == SAE_IDLE) SaIdle(idle, r, 1.0f, next);
+        else                  SaRev(rev, r, 1.0f, next);
+    } else if (s.state == next) {
+        const float inc = (next == SAE_IDLE ? 0.1f : 0.05f) * step;
+        s.fadeA += inc; if (s.fadeA > 1.0f) s.fadeA = 1.0f;
+        s.fadeB += inc; if (s.fadeB > 1.0f) s.fadeB = 1.0f;
+        if (next == SAE_IDLE) {
+            SaIdle(idle, r, s.fadeA, next);
+            if (s.fadeB < 0.99f) SaRev(rev, r, s.fadeB, next);   // иначе обороты остановлены
+        } else {
+            SaRev(rev, r, s.fadeA, next);
+            if (s.fadeB < 0.99f) SaIdle(idle, r, s.fadeB, next); // иначе холостые остановлены
+        }
+    } else {
+        s.state = next;
+        s.fadeA = s.fadeB = 0.0f;
+        SaIdle(idle, r, 0.0f, next);
+        SaRev(rev, r, 0.0f, next);
+    }
+}
+
+typedef uint8_t(__thiscall* ComputeVolumeFn)(void* am, uint8_t emittingVolume, float intensity, float distance);
+typedef int32_t(__thiscall* SampleOffsetFn)(void* sm, uint32_t sample);
+typedef void(__thiscall* QueueSampleFn)(void* am);
+
+// Ставит в очередь одну петлю. baseFreq - частота при множителе 1.
+static void SaQueueLayer(const SaEngineGame& g, uint8_t* am, const SaLayer& l, uint32_t sample,
+                         uint32_t counter, uint32_t baseFreq, const AccelLoop* loop, bool drown) {
+    if (!l.on) {
+        return;                                   // петля остановлена: игра сама её отпустит
+    }
+    int32_t emitting = (int32_t)(g.refVolume * l.amp + 0.5f);
+    if (drown) emitting >>= 2;                    // как ветка NPC в VC
+    emitting = emitting * (int32_t)dpe_volume / 100;
+    if (emitting > 127) emitting = 127;
+    if (emitting <= 0) {
+        return;
+    }
+    const uint8_t volume = ((ComputeVolumeFn)g.computeVolume)(am, (uint8_t)emitting, 50.0f,
+                                                             *(const float*)(am + 0x30));
+    if (!volume) {
+        return;
+    }
+    const int32_t entity = *(const int32_t*)(am + 0x14);   // m_nEntityIndex
+    uint32_t freq = (uint32_t)(int32_t)((float)baseFreq * l.freq) + (uint32_t)((entity * 100) % 1000);
+    if (!loop && (sample == g.halfRate[0] || sample == g.halfRate[1])) {
+        freq >>= 1;
+    }
+    *(uint32_t*)(am + 0x18) = counter;            // m_nCounter
+    *(uint32_t*)(am + 0x1C) = sample;             // m_nSampleIndex
+    *(uint32_t*)(am + 0x28) = freq;               // m_nFrequency
+    am[0x2C] = volume;                            // m_nVolume
+    am[0x40] = (uint8_t)emitting;                 // m_nEmittingVolume
+    if (loop) {
+        *(uint32_t*)(am + 0x38) = loop->loopStart;
+        *(uint32_t*)(am + 0x3C) = loop->loopEnd;
+    } else {
+        *(int32_t*)(am + 0x38) = ((SampleOffsetFn)g.loopStart)((void*)g.sampleManager, sample);
+        *(int32_t*)(am + 0x3C) = ((SampleOffsetFn)g.loopEnd)((void*)g.sampleManager, sample);
+    }
+    ((QueueSampleFn)g.queue)(am);
+}
+
+extern "C" {
+    uint8_t   dpe_saeng_done   __asm__("dpe_saeng_done")   = 0; // петли уже в очереди
+    uintptr_t dpe_vc_queue_fn  __asm__("dpe_vc_queue_fn")  = 0x5F7560;
+    uintptr_t dpe_iii_queue_fn __asm__("dpe_iii_queue_fn") = 0x57B070;
+}
+
+static void SaEngineQueue(const SaEngineGame& g, uint8_t* am, const uint8_t* params) {
+    dpe_saeng_done = 0;
+    const uint8_t* veh = *(uint8_t* const*)(params + g.paramsVehicle);
+    if (!veh || veh != ((FindPlayerVehicleFn)g.findPlayerVehicle)()) {
+        return;                                   // машины NPC звучат как в игре
+    }
+    if (*(const uint16_t*)(veh + 0x5C) == g.caddyModel) {
+        return;
+    }
+    const uint32_t index = *(const uint32_t*)(params + g.paramsIndex);
+    if (index >= g.settingsCount) {
+        return;
+    }
+    const uint8_t* settings = (const uint8_t*)(g.settings + index * 28);
+    const uint32_t revSample = *(const uint32_t*)settings;
+    const uint32_t idleSample = g.idleFirst + settings[4];
+
+    // Обороты как у NPC в SA: доля максимальной скорости, без передач.
+    float r = 0.0f;
+    const uint8_t* tr = *(uint8_t* const*)(params + g.paramsTransmission);
+    if (tr) {
+        const float maxVel = *(const float*)(tr + 0x50);   // cTransmission::fMaxVelocity
+        if (maxVel > 0.0f) {
+            float v = *(const float*)(params + g.paramsVelocity);
+            if (v < 0.0f) v = -v;
+            r = SaClamp01(v / maxVel);
+        }
+    }
+
+    // Новая машина, перерыв (вышел, двигатель глох, загрузка) - начинаем как при запуске.
+    const int32_t now = *(const int32_t*)g.timeMs;
+    if (g_saEngine.veh != veh || now - g_saEngine.lastMs > 500 || now < g_saEngine.lastMs) {
+        g_saEngine.veh = veh;
+        g_saEngine.state = SAE_OFF;
+    }
+    g_saEngine.lastMs = now;
+    float ts = *(const float*)g.timeStep;
+    if (!(ts > 0.0f)) ts = 0.0f;
+    if (ts > 3.0f)    ts = 3.0f;
+
+    SaLayer idle, rev;
+    SaEngineStep(r, ts * (30.0f / 50.0f), idle, rev);
+
+    const bool drown = g.drownFlag && (veh[g.drownFlag] & 1);
+    uint32_t muscleSample = 0;
+    const uint32_t* entry = nullptr;
+    const AccelLoop* loop = MuscleLoopFor(*g.muscle, veh, params, &muscleSample, &entry);
+    if (loop) {
+        SaQueueLayer(g, am, rev, muscleSample, 0x40, entry[2], loop, drown);
+    } else {
+        SaQueueLayer(g, am, rev, revSample, 2, 22050, nullptr, drown);
+    }
+    SaQueueLayer(g, am, idle, idleSample, 0x34, 22050, nullptr, drown);
+    dpe_saeng_done = 1;
+}
+
+extern "C" __attribute__((fastcall)) void VcSaEngine(uint32_t* regs) __asm__("dpe_vc_saeng");
+extern "C" __attribute__((fastcall)) void VcSaEngine(uint32_t* regs) {
+    SaEngineQueue(VC_SA_ENGINE, (uint8_t*)regs[4], (const uint8_t*)regs[0]);   // ebx, edi
+}
+extern "C" __attribute__((fastcall)) void IIISaEngine(uint32_t* regs) __asm__("dpe_iii_saeng");
+extern "C" __attribute__((fastcall)) void IIISaEngine(uint32_t* regs) {
+    SaEngineQueue(III_SA_ENGINE, (uint8_t*)regs[4], (const uint8_t*)regs[0]);  // ebx, edi
+}
+
+// Вместо "call AddSampleToRequestedQueue" (ecx = ebx = cAudioManager, edi = cVehicleParams*,
+// FPU-стек пуст). Если петли уже в очереди - назад, иначе переход на оригинал с тем же
+// адресом возврата.
+extern "C" void VcSaEngineStub()  __asm__("dpe_vc_saeng_stub");
+extern "C" void IIISaEngineStub() __asm__("dpe_iii_saeng_stub");
+__asm__(
+    ".text\n"
+    ".globl dpe_vc_saeng_stub\n"
+    "dpe_vc_saeng_stub:\n"
+    "    cmpb   $0, dpe_saengine\n"
+    "    je     1f\n"
+    "    pushal\n"
+    "    movl   %esp, %ecx\n"
+    "    call   dpe_vc_saeng\n"
+    "    popal\n"
+    "    cmpb   $0, dpe_saeng_done\n"
+    "    je     1f\n"
+    "    ret\n"
+    "1:\n"
+    "    jmp    *dpe_vc_queue_fn\n"
+    ".globl dpe_iii_saeng_stub\n"
+    "dpe_iii_saeng_stub:\n"
+    "    cmpb   $0, dpe_saengine\n"
+    "    je     1f\n"
+    "    pushal\n"
+    "    movl   %esp, %ecx\n"
+    "    call   dpe_iii_saeng\n"
+    "    popal\n"
+    "    cmpb   $0, dpe_saeng_done\n"
+    "    je     1f\n"
+    "    ret\n"
+    "1:\n"
+    "    jmp    *dpe_iii_queue_fn\n"
+);
+
+// Вызов на месте "call queue" (5 байт) заменяется вызовом заглушки.
+static bool HookSaEngine(uintptr_t at, uintptr_t queue, void* stub) {
+    uint8_t orig[5], code[5];
+    EncodeBranch(orig, 0xE8, at, queue);
+    if (!BytesEqual(at, orig, sizeof(orig))) {
+        return false;
+    }
+    EncodeBranch(code, 0xE8, at, (uintptr_t)stub);
+    return WriteBytes(at, code, sizeof(code));
+}
+
 static bool IsVC10() {
     static const uint8_t entry[4] = { 0x55, 0x89, 0xE5, 0x53 };
     return BytesEqual(0x667BF0, entry, sizeof(entry));
@@ -1682,6 +2243,12 @@ static bool PatchVC() {
         g_muscleHooked = HookVcMuscle();
         if (!g_muscleHooked) {
             LogWarning("AltMuscleSound unavailable: could not install the engine sample hooks");
+        }
+    }
+    if (g_flexible || (dpe_saengine && (g_cars || g_bikes || g_haveExceptions))) {
+        g_saEngineHooked = HookSaEngine(0x5F29A2, 0x5F7560, (void*)&VcSaEngineStub);
+        if (!g_saEngineHooked) {
+            LogWarning("SAEngineSound unavailable: could not install the engine queue hook");
         }
     }
     if (g_flexible || g_worldVolume != 100) {
@@ -1834,6 +2401,12 @@ static bool PatchIII() {
             LogWarning("AltMuscleSound unavailable: could not install the engine sample hooks");
         }
     }
+    if (g_flexible || (dpe_saengine && (g_cars || g_haveExceptions))) {
+        g_saEngineHooked = HookSaEngine(0x56AC63, 0x57B070, (void*)&IIISaEngineStub);
+        if (!g_saEngineHooked) {
+            LogWarning("SAEngineSound unavailable: could not install the engine queue hook");
+        }
+    }
     if (g_flexible || g_worldVolume != 100) {
         g_findPlayerPed     = 0x4A1150;
         g_audioEntities     = 0x1DC8;
@@ -1930,6 +2503,7 @@ static void LogPatched(const char* game, bool ok, bool reloadHooked) {
     LStr(l, ", volume hook: "); LStr(l, g_volHooked ? "yes" : "no");
     if (!g_isSA) {
         LStr(l, ", muscle hook: "); LStr(l, g_muscleHooked ? "yes" : "no");
+        LStr(l, ", SA engine hook: "); LStr(l, g_saEngineHooked ? "yes" : "no");
     }
     LStr(l, ", reload hook: "); LStr(l, reloadHooked ? "on" : "off");
     LogWrite(l);
