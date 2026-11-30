@@ -30,10 +30,10 @@
 //               из двигателя игрока, зацикленный, с высотой по скорости и передаче,
 //               как у NPC. Без строки AltMuscleSound включено.
 //               Если звуки игры заменены, петля в записи разгона ищется автоматически.
-//   SAEngineSound=1  только III и VC: NPC-звук двигателя машины игрока устроен как у NPC
+//   SAStyleEngine=0  только III и VC: 1 = NPC-звук двигателя машины игрока устроен как у NPC
 //               в San Andreas: петли холостых и оборотов плавно сменяют друг друга,
 //               высота растёт со скоростью, без передач. 0 = как у NPC в этой игре.
-//               Без строки включено. См. раздел "Двигатель NPC как в San Andreas".
+//               Без строки выключено. См. раздел "Двигатель NPC как в San Andreas".
 //   ReloadKey=F7  клавиша, по которой ini перечитывается прямо в игре (F1..F12, буква,
 //               цифра или их код клавиши Windows, например 118 или 0x76 = F7).
 //               0 = выключено. Клавиша читается из состояния клавиатуры игры, как
@@ -259,9 +259,9 @@ extern "C" {
     uint8_t dpe_vc_bikes __asm__("dpe_vc_bikes") = 1;
     uint8_t dpe_iii_cars __asm__("dpe_iii_cars") = 1;
     uint8_t dpe_muscle   __asm__("dpe_muscle")   = 1; // AltMuscleSound=1 (III и VC)
-    uint8_t dpe_saengine __asm__("dpe_saengine") = 1; // SAEngineSound=1 (III и VC)
+    uint8_t dpe_saengine __asm__("dpe_saengine") = 0; // SAStyleEngine=1 (III и VC)
 }
-static bool g_saEngineHooked = false; // стоит вставка SAEngineSound (для журнала)
+static bool g_saEngineHooked = false; // стоит вставка SAStyleEngine (для журнала)
 static void ResetSaEngine();
 
 // Маслкары (III и VC): модели, которым под газом ставится звук разгона игрока. Список
@@ -641,9 +641,9 @@ static void LoadSettings(bool reloading = false) {
     g_muscleLogged = 0;
     dpe_muscle = enabled && ReadSetting(L"AltMuscleSound", 1) != 0 ? 1 : 0;
 
-    // Двигатель NPC как в SA (читают только III и VC). Без строки включено.
+    // Двигатель NPC как в SA (читают только III и VC). Без строки выключено.
     // Состояние двигателя сбрасывается: при перечитывании он начнёт с чистого листа.
-    dpe_saengine = enabled && ReadSetting(L"SAEngineSound", 1) != 0 ? 1 : 0;
+    dpe_saengine = enabled && ReadSetting(L"SAStyleEngine", 0) != 0 ? 1 : 0;
     ResetSaEngine();
 
     g_saVolumeDb = PercentToDb(dpe_volume);
@@ -711,7 +711,7 @@ static void LogSettings(const char* prefix) {
     LStr(l, " WorldVolume="); LInt(l, (int)g_worldVolume);
     if (!g_isSA) {                                   // только III и VC
         LStr(l, " AltMuscleSound="); LInt(l, dpe_muscle);
-        LStr(l, " SAEngineSound=");  LInt(l, dpe_saengine);
+        LStr(l, " SAStyleEngine=");  LInt(l, dpe_saengine);
     } else {
         LStr(l, " CruiseControlOnly="); LInt(l, g_cruiseOnly);
     }
@@ -1855,7 +1855,7 @@ static bool HookIIIMuscle() {
                       sizeof(III_MUSCLE_LOOP_ORIGINAL), III_MUSCLE_LOOP_CALL);
 }
 
-// ---------- Двигатель NPC как в San Andreas (SAEngineSound, GTA III и VC) ----------
+// ---------- Двигатель NPC как в San Andreas (SAStyleEngine, GTA III и VC) ----------
 //
 // В III и VC у машины NPC две петли: холостые (своя у банка двигателя, сэмпл
 // idleFirst + банк, счётчик 0x34) и обороты (aVehicleSettings[i].m_nAccelerationSampleIndex,
@@ -2248,7 +2248,7 @@ static bool PatchVC() {
     if (g_flexible || (dpe_saengine && (g_cars || g_bikes || g_haveExceptions))) {
         g_saEngineHooked = HookSaEngine(0x5F29A2, 0x5F7560, (void*)&VcSaEngineStub);
         if (!g_saEngineHooked) {
-            LogWarning("SAEngineSound unavailable: could not install the engine queue hook");
+            LogWarning("SAStyleEngine unavailable: could not install the engine queue hook");
         }
     }
     if (g_flexible || g_worldVolume != 100) {
@@ -2404,7 +2404,7 @@ static bool PatchIII() {
     if (g_flexible || (dpe_saengine && (g_cars || g_haveExceptions))) {
         g_saEngineHooked = HookSaEngine(0x56AC63, 0x57B070, (void*)&IIISaEngineStub);
         if (!g_saEngineHooked) {
-            LogWarning("SAEngineSound unavailable: could not install the engine queue hook");
+            LogWarning("SAStyleEngine unavailable: could not install the engine queue hook");
         }
     }
     if (g_flexible || g_worldVolume != 100) {
