@@ -141,8 +141,6 @@ static bool BytesEqual(uintptr_t addr, const uint8_t* bytes, size_t size) {
     return true;
 }
 
-static void LogPatchError(const char* action, uintptr_t addr);
-
 struct PatchWrite {
     uintptr_t addr;
     const uint8_t* bytes;
@@ -157,7 +155,6 @@ static bool WritePatches(PatchWrite* patches, size_t count) {
         // Один регион гарантирует одинаковую исходную защиту для всего диапазона.
         if (ReadableRegionSize(patch.addr) < patch.size ||
             !VirtualProtect((void*)patch.addr, patch.size, PAGE_EXECUTE_READWRITE, &patch.oldProt)) {
-            LogPatchError("cannot make patch writable", patch.addr);
             break;
         }
     }
@@ -175,11 +172,9 @@ static bool WritePatches(PatchWrite* patches, size_t count) {
     while (ready > 0) {
         const PatchWrite& patch = patches[--ready];
         DWORD ignored;
-        if (!VirtualProtect((void*)patch.addr, patch.size, patch.oldProt, &ignored)) {
-            LogPatchError("cannot restore page protection", patch.addr);
-        }
-        if (written && !FlushInstructionCache(GetCurrentProcess(), (void*)patch.addr, patch.size)) {
-            LogPatchError("cannot flush instruction cache", patch.addr);
+        VirtualProtect((void*)patch.addr, patch.size, patch.oldProt, &ignored);
+        if (written) {
+            FlushInstructionCache(GetCurrentProcess(), (void*)patch.addr, patch.size);
         }
     }
     return written;
@@ -239,7 +234,6 @@ static uint32_t g_worldVolume = 100; // проценты, 0..100
 static int  g_reloadKey   = VK_F7; // 0 = перечитывание выключено
 static bool g_flexible    = false; // стоят патчи, которые читают настройки на лету
 static bool g_worldHooked = false; // стоит вставка приглушения звуков мира
-static bool g_volHooked   = false; // стоит вставка Volume (для журнала)
 
 static void CheckReloadKey();
 
@@ -261,7 +255,6 @@ extern "C" {
     uint8_t dpe_muscle   __asm__("dpe_muscle")   = 1; // AltMuscleSound=1 (III и VC)
     uint8_t dpe_saengine __asm__("dpe_saengine") = 0; // SAStyleEngine=1 (III и VC)
 }
-static bool g_saEngineHooked = false; // стоит вставка SAStyleEngine (для журнала)
 static void ResetSaEngine();
 
 // Маслкары (III и VC): модели, которым под газом ставится звук разгона игрока. Список
@@ -271,8 +264,6 @@ static const wchar_t MUSCLE_CARS_VC[]  = L"164,169,205,206,207,224,232,233,234,2
 static const wchar_t* g_muscleDefaultCars = L"";
 static const uint32_t MUSCLE_MAX_MODEL = 1024;
 static uint8_t  g_muscleModels[MUSCLE_MAX_MODEL / 8]; // битовая карта по номеру модели
-static bool     g_muscleHooked = false;  // стоят вставки (для журнала)
-static uint32_t g_muscleLogged = 0;      // для какой модели уже записана строка в журнал
 
 static bool IsMuscleModel(uint32_t model) {
     return model < MUSCLE_MAX_MODEL && (g_muscleModels[model >> 3] & (1u << (model & 7)));
@@ -484,88 +475,6 @@ static void FindIni(HINSTANCE hinst) {
     g_haveIni = attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-// ---------- Журнал DummyPlayerEngine.log (рядом с .asi) ----------
-//
-// Какой ini найден, какие значения прочитаны, какие вставки стоят, нажатия ReloadKey.
-// Перезаписывается при каждом запуске игры. Пишется в UTF-8.
-
-static wchar_t g_logPath[MAX_PATH];
-static bool    g_haveLog = false;
-
-struct LogLine {
-    char s[700];
-    int  n;
-};
-
-static void LStr(LogLine& l, const char* t) {
-    while (*t && l.n < (int)sizeof(l.s) - 3) l.s[l.n++] = *t++;
-}
-
-static void LInt(LogLine& l, int v) {
-    char tmp[12];
-    int k = 0;
-    unsigned u = v < 0 ? 0u - (unsigned)v : (unsigned)v;
-    do { tmp[k++] = (char)('0' + u % 10); u /= 10; } while (u && k < 11);
-    if (v < 0 && l.n < (int)sizeof(l.s) - 3) l.s[l.n++] = '-';
-    while (k > 0 && l.n < (int)sizeof(l.s) - 3) l.s[l.n++] = tmp[--k];
-}
-
-static void LHex(LogLine& l, unsigned v) {
-    LStr(l, "0x");
-    char tmp[8];
-    int k = 0;
-    do { tmp[k++] = "0123456789ABCDEF"[v & 15]; v >>= 4; } while (v && k < 8);
-    while (k > 0 && l.n < (int)sizeof(l.s) - 3) l.s[l.n++] = tmp[--k];
-}
-
-static void LPath(LogLine& l, const wchar_t* p) {
-    const int room = (int)sizeof(l.s) - 3 - l.n;
-    if (room <= 0) return;
-    const int w = WideCharToMultiByte(CP_UTF8, 0, p, -1, l.s + l.n, room, nullptr, nullptr);
-    if (w > 0) l.n += w - 1; // без завершающего нуля
-}
-
-static void LogWrite(LogLine& l) {
-    if (!g_haveLog) return;
-    l.s[l.n++] = '\r';
-    l.s[l.n++] = '\n';
-    HANDLE f = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD written;
-    WriteFile(f, l.s, (DWORD)l.n, &written, nullptr);
-    CloseHandle(f);
-}
-
-static void LogPatchError(const char* action, uintptr_t addr) {
-    LogLine l; l.n = 0;
-    LStr(l, "patch: "); LStr(l, action);
-    LStr(l, " at "); LHex(l, (unsigned)addr);
-    LogWrite(l);
-}
-
-static void LogWarning(const char* message) {
-    LogLine l; l.n = 0;
-    LStr(l, "warning: "); LStr(l, message);
-    LogWrite(l);
-}
-
-static void OpenLog() {
-    int i = 0;
-    while (i < MAX_PATH - 1 && g_iniPath[i]) { g_logPath[i] = g_iniPath[i]; ++i; }
-    g_logPath[i] = 0;
-    if (i < 4) return;
-    g_logPath[i - 3] = L'l'; g_logPath[i - 2] = L'o'; g_logPath[i - 1] = L'g';
-    HANDLE f = CreateFileW(g_logPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    static const char bom[3] = { (char)0xEF, (char)0xBB, (char)0xBF };
-    DWORD written;
-    WriteFile(f, bom, 3, &written, nullptr);
-    CloseHandle(f);
-    g_haveLog = true;
-}
-
 static void ResetPlayerEngine() {
     // Пока звуковая система не запущена или игрок пешком, канал останавливать не нужно.
     if (!g_audioManager || !g_audioManager[0] ||
@@ -638,7 +547,6 @@ static void LoadSettings(bool reloading = false) {
     wchar_t list[1024];
     GetPrivateProfileStringW(g_gameIniSection, L"AltMuscleSoundCars", g_muscleDefaultCars, list, 1024, g_iniPath);
     ParseModelList(list, g_muscleModels);
-    g_muscleLogged = 0;
     dpe_muscle = enabled && ReadSetting(L"AltMuscleSound", 1) != 0 ? 1 : 0;
 
     // Двигатель NPC как в SA (читают только III и VC). Без строки выключено.
@@ -696,47 +604,8 @@ static int ParseKey(const wchar_t* s) {
     return value;
 }
 
-static void LogSettings(const char* prefix) {
-    LogLine l; l.n = 0;
-    LStr(l, prefix);
-    if (!g_enabled) {
-        LStr(l, "Enabled=0 (the mod is off in this game)");
-        LogWrite(l);
-        return;
-    }
-    LStr(l, "Cars=");  LInt(l, g_cars);
-    LStr(l, " Bikes="); LInt(l, g_bikes);
-    LStr(l, " Quads="); LInt(l, g_quads);
-    LStr(l, " Volume=");      LInt(l, (int)dpe_volume);
-    LStr(l, " WorldVolume="); LInt(l, (int)g_worldVolume);
-    if (!g_isSA) {                                   // только III и VC
-        LStr(l, " AltMuscleSound="); LInt(l, dpe_muscle);
-        LStr(l, " SAStyleEngine=");  LInt(l, dpe_saengine);
-    } else {
-        LStr(l, " CruiseControlOnly="); LInt(l, g_cruiseOnly);
-    }
-    LStr(l, " ExceptionVehicles=");
-    bool first = true;
-    for (uint32_t m = 0; m < MUSCLE_MAX_MODEL; ++m) {
-        if (!IsExceptionModel(m)) continue;
-        if (l.n > (int)sizeof(l.s) - 16) { LStr(l, ",..."); break; }
-        if (!first) LStr(l, ",");
-        LInt(l, (int)m);
-        first = false;
-    }
-    if (first) LStr(l, "none");
-    LogWrite(l);
-}
-
 static void LoadConfig(HINSTANCE hinst) {
     FindIni(hinst);
-    OpenLog();
-    {
-        LogLine l; l.n = 0;
-        LStr(l, "ini: "); LPath(l, g_iniPath);
-        LStr(l, g_haveIni ? "  (found)" : "  (NOT FOUND - using defaults: no changes to volume)");
-        LogWrite(l);
-    }
     LoadSettings();
     if (g_haveIni && g_gameIniSection) {
         wchar_t buf[32];
@@ -744,7 +613,6 @@ static void LoadConfig(HINSTANCE hinst) {
         g_reloadKey = ParseKey(buf);
     }
     g_flexible = g_haveIni && g_gameIniSection && g_reloadKey != 0;
-    LogSettings("start: ");
 }
 
 // Заменяет 6 байт "mov al, [esp+N]; mov ecx, ebx" на "call stub; nop".
@@ -1028,7 +896,6 @@ struct SaCruiseScript {
 };
 static SaCruiseScript g_saCruise[16];
 static uint32_t g_saCruiseNext = 0;
-static uint8_t  g_saCruiseLogged = 0; // какие скрипты уже записаны в журнал (биты)
 
 static int32_t FindBytes(const uint8_t* p, uint32_t n, const uint8_t* what, uint32_t len, uint32_t from = 0) {
     for (uint32_t i = from; i + len <= n; ++i) {
@@ -1075,13 +942,6 @@ static void SaClassifyScript(const uint8_t* script, const uint8_t* code, SaCruis
         }
     } else if (FindBytes(code, n, chasity, sizeof(chasity)) >= 0 && FindBytes(code, n, setOn, sizeof(setOn)) >= 0) {
         e->kind = CRUISE_CHASITY;
-    }
-    if (e->kind != CRUISE_NONE && !(g_saCruiseLogged & (1u << e->kind))) {
-        g_saCruiseLogged |= (uint8_t)(1u << e->kind);
-        LogLine l; l.n = 0;
-        LStr(l, e->kind == CRUISE_CJPP ? "cruise: found CJ Pushes Pedal (CJPP)"
-                                       : "cruise: found Vehicle Cruise Control by Chasity");
-        LogWrite(l);
     }
 }
 
@@ -1300,7 +1160,6 @@ static void __fastcall SaCalcVolumeHook(uint8_t* sound) {
 static bool FindCallPatches(uintptr_t lo, uintptr_t hi, uintptr_t target, uintptr_t hook,
                             PatchWrite* patches, uint8_t (*code)[5], size_t expected) {
     if (!IsReadable(lo, hi - lo)) {
-        LogPatchError("cannot read call sites", lo);
         return false;
     }
     size_t count = 0;
@@ -1311,19 +1170,14 @@ static bool FindCallPatches(uintptr_t lo, uintptr_t hi, uintptr_t target, uintpt
                              ((uint32_t)p[3] << 16) | ((uint32_t)p[4] << 24);
         if (rel != (uint32_t)(target - (a + 5))) continue;
         if (count == expected) {
-            LogPatchError("too many matching calls", a);
-            return false;
+            return false;                         // лишний вызов: код уже кто-то менял
         }
         EncodeBranch(code[count], 0xE8, a, hook);
         patches[count] = {a, code[count], sizeof(code[count]), 0};
         ++count;
         a += 4;
     }
-    if (count != expected) {
-        LogPatchError("missing expected calls in range starting", lo);
-        return false;
-    }
-    return true;
+    return count == expected;
 }
 
 static bool IsSA10US() {
@@ -1349,15 +1203,12 @@ static bool PatchSA() {
         constexpr size_t callsPerFunction = 5;
         PatchWrite calls[2 * callsPerFunction];
         uint8_t code[2 * callsPerFunction][5];
-        g_volHooked =
-            FindCallPatches(SA_DUMMY_TRANSITION, SA_DUMMY_TRANSITION_E, SA_DUMMY_IDLE_VOL,
+        if (FindCallPatches(SA_DUMMY_TRANSITION, SA_DUMMY_TRANSITION_E, SA_DUMMY_IDLE_VOL,
                             (uintptr_t)&SaDummyIdleVolHook, calls, code, callsPerFunction) &&
             FindCallPatches(SA_DUMMY_TRANSITION, SA_DUMMY_TRANSITION_E, SA_DUMMY_REV_VOL,
                             (uintptr_t)&SaDummyRevVolHook, calls + callsPerFunction,
-                            code + callsPerFunction, callsPerFunction) &&
+                            code + callsPerFunction, callsPerFunction)) {
             WritePatches(calls, 2 * callsPerFunction);
-        if (!g_volHooked) {
-            LogWarning("Volume unavailable: could not install the engine volume hook");
         }
     }
 
@@ -1368,9 +1219,6 @@ static bool PatchSA() {
             FindCallPatches(SA_CALC_VOLUME_CALL, SA_CALC_VOLUME_CALL + 5, SA_CALC_VOLUME,
                             (uintptr_t)&SaCalcVolumeHook, &call, code, 1) &&
             WritePatches(&call, 1);
-        if (!g_worldHooked) {
-            LogWarning("WorldVolume unavailable: could not install the world volume hook");
-        }
     }
     return true;
 }
@@ -1583,7 +1431,6 @@ static const StockAccelLoop STOCK_ACCEL_LOOPS[11] = {
 struct AccelLoop {
     uint8_t  state;
     uint32_t loopStart, loopEnd; // байты
-    int32_t  quality;            // оценка * 100 (для журнала)
 };
 static AccelLoop g_accelLoops[16]; // по банку двигателя - bankFirst
 
@@ -1595,7 +1442,6 @@ static const AccelLoop* GetAccelLoop(const MuscleGame& g, uint32_t bank, const u
                 c.state = LOOP_STOCK;
                 c.loopStart = s.loopStart;
                 c.loopEnd = s.loopEnd;
-                c.quality = 0;
                 break;
             }
         }
@@ -1611,35 +1457,14 @@ static const AccelLoop* GetAccelLoop(const MuscleGame& g, uint32_t bank, const u
         const uintptr_t data = mem + entry[0] - base;
         LoopFound r = {0, 0, 0.0, 0.0};
         c.state = LOOP_NONE;
-        c.quality = 0;
         if (mem && entry[0] >= base && entry[1] >= 4 && IsReadable(data, entry[1]) &&
             FindLoop((const int16_t*)data, entry[1] / 2, entry[2], &r) && r.score >= LOOP_MIN_SCORE) {
             c.state = LOOP_FOUND;
             c.loopStart = r.start * 2;
             c.loopEnd = r.end * 2;
-            c.quality = (int32_t)(r.score * 100);
         }
     }
     return c.state == LOOP_STOCK || c.state == LOOP_FOUND ? &c : nullptr;
-}
-
-static void LogMuscle(uint32_t model, uint32_t bank, uint32_t sample, const uint32_t* entry, const AccelLoop* loop) {
-    LogLine l; l.n = 0;
-    LStr(l, "muscle: model "); LInt(l, (int)model);
-    LStr(l, ", bank ");        LInt(l, (int)bank);
-    if (sample) { LStr(l, ", sample "); LHex(l, sample); }
-    if (loop) {
-        LStr(l, ", loop "); LInt(l, (int)loop->loopStart); LStr(l, ".."); LInt(l, (int)loop->loopEnd);
-        if (loop->state == LOOP_STOCK) {
-            LStr(l, " (original sound)");
-        } else {
-            LStr(l, " (found automatically, match "); LInt(l, loop->quality); LStr(l, "%)");
-        }
-    } else {
-        LStr(l, ": no seamless loop found in this sound (size "); LInt(l, (int)entry[1]);
-        LStr(l, ", "); LInt(l, (int)entry[2]); LStr(l, " Hz), keeping the NPC sound");
-    }
-    LogWrite(l);
 }
 
 extern "C" {
@@ -1670,13 +1495,6 @@ static const AccelLoop* MuscleLoopFor(const MuscleGame& g, const uint8_t* veh, c
     const uint32_t sample = g.sampleFirst + 3 * (bank - g.bankFirst);
     const uint32_t* entry = (const uint32_t*)(g.sampleTable + sample * 20);
     const AccelLoop* loop = GetAccelLoop(g, bank, entry);
-    if (!loop && !*(const uint8_t*)g.bankLoaded) {
-        return nullptr;                           // звуки ещё не загружены
-    }
-    if (g_muscleLogged != model) {                // по строке на модель
-        g_muscleLogged = model;
-        LogMuscle(model, bank, sample, entry, loop);
-    }
     if (!loop || entry[2] < 4000 || entry[2] > 96000) {
         return nullptr;
     }
@@ -2233,32 +2051,21 @@ static bool PatchVC() {
         if (!WriteJmp(VC_CADDY_CHECK, (uintptr_t)&VcTypeStub, 11)) return false;
     }
     if (g_flexible || (dpe_volume != 100 && (g_cars || g_bikes || g_haveExceptions))) {
-        g_volHooked = BytesEqual(VC_VOL_SITE, VC_VOL_ORIGINAL, sizeof(VC_VOL_ORIGINAL)) &&
-                      WriteVolumeCall(VC_VOL_CALL, (void*)&VcVolStub);
-        if (!g_volHooked) {
-            LogWarning("Volume unavailable: could not install the engine volume hook");
+        if (BytesEqual(VC_VOL_SITE, VC_VOL_ORIGINAL, sizeof(VC_VOL_ORIGINAL))) {
+            WriteVolumeCall(VC_VOL_CALL, (void*)&VcVolStub);
         }
     }
     if (g_flexible || (dpe_muscle && (g_cars || g_haveExceptions))) {
-        g_muscleHooked = HookVcMuscle();
-        if (!g_muscleHooked) {
-            LogWarning("AltMuscleSound unavailable: could not install the engine sample hooks");
-        }
+        HookVcMuscle();
     }
     if (g_flexible || (dpe_saengine && (g_cars || g_bikes || g_haveExceptions))) {
-        g_saEngineHooked = HookSaEngine(0x5F29A2, 0x5F7560, (void*)&VcSaEngineStub);
-        if (!g_saEngineHooked) {
-            LogWarning("SAStyleEngine unavailable: could not install the engine queue hook");
-        }
+        HookSaEngine(0x5F29A2, 0x5F7560, (void*)&VcSaEngineStub);
     }
     if (g_flexible || g_worldVolume != 100) {
         g_findPlayerPed     = 0x4BC120;
         g_audioEntities     = 0x1F10;
         g_audioEntityCount  = 250;
         g_worldHooked = HookQueue(0x5F7560, VC_QUEUE_ORIGINAL, sizeof(VC_QUEUE_ORIGINAL), (void*)&VcQueueStub);
-        if (!g_worldHooked) {
-            LogWarning("WorldVolume unavailable: could not install the world volume hook");
-        }
     }
     return true;
 }
@@ -2389,32 +2196,21 @@ static bool PatchIII() {
         if (!WriteBytes(III_JNE, jmpShort, sizeof(jmpShort))) return false;
     }
     if (g_flexible || ((g_cars || g_haveExceptions) && dpe_volume != 100)) {
-        g_volHooked = BytesEqual(III_VOL_SITE, III_VOL_ORIGINAL, sizeof(III_VOL_ORIGINAL)) &&
-                      WriteVolumeCall(III_VOL_CALL, (void*)&IIIVolStub);
-        if (!g_volHooked) {
-            LogWarning("Volume unavailable: could not install the engine volume hook");
+        if (BytesEqual(III_VOL_SITE, III_VOL_ORIGINAL, sizeof(III_VOL_ORIGINAL))) {
+            WriteVolumeCall(III_VOL_CALL, (void*)&IIIVolStub);
         }
     }
     if (g_flexible || (dpe_muscle && (g_cars || g_haveExceptions))) {
-        g_muscleHooked = HookIIIMuscle();
-        if (!g_muscleHooked) {
-            LogWarning("AltMuscleSound unavailable: could not install the engine sample hooks");
-        }
+        HookIIIMuscle();
     }
     if (g_flexible || (dpe_saengine && (g_cars || g_haveExceptions))) {
-        g_saEngineHooked = HookSaEngine(0x56AC63, 0x57B070, (void*)&IIISaEngineStub);
-        if (!g_saEngineHooked) {
-            LogWarning("SAStyleEngine unavailable: could not install the engine queue hook");
-        }
+        HookSaEngine(0x56AC63, 0x57B070, (void*)&IIISaEngineStub);
     }
     if (g_flexible || g_worldVolume != 100) {
         g_findPlayerPed     = 0x4A1150;
         g_audioEntities     = 0x1DC8;
         g_audioEntityCount  = 200;
         g_worldHooked = HookQueue(0x57B070, III_QUEUE_ORIGINAL, sizeof(III_QUEUE_ORIGINAL), (void*)&IIIQueueStub);
-        if (!g_worldHooked) {
-            LogWarning("WorldVolume unavailable: could not install the world volume hook");
-        }
     }
     return true;
 }
@@ -2456,7 +2252,6 @@ static void CheckReloadKey() {
     if (GameKeyDown((const int16_t*)g_newKeyState, g_reloadKey) &&
         !GameKeyDown((const int16_t*)g_oldKeyState, g_reloadKey)) {
         LoadSettings(true);
-        LogSettings("ReloadKey pressed, reloaded: ");
     }
 }
 
@@ -2491,22 +2286,7 @@ static bool HookSaReloadKey() {
     if (HookReloadKey(0x53BEE0, 0x53BF0B, 0x541DD0)) return true;
     if (!g_worldHooked || !IsReadable(SA_FRAME_COUNTER, sizeof(uint32_t))) return false;
     g_saReloadFrame = (const uint32_t*)SA_FRAME_COUNTER;
-    LogWarning("ReloadKey: using the San Andreas audio update fallback");
     return true;
-}
-
-static void LogPatched(const char* game, bool ok, bool reloadHooked) {
-    LogLine l; l.n = 0;
-    LStr(l, "game: "); LStr(l, game);
-    LStr(l, ok ? ", engine patch OK" : ", engine patch FAILED");
-    LStr(l, ", world hook: "); LStr(l, g_worldHooked ? "yes" : "no");
-    LStr(l, ", volume hook: "); LStr(l, g_volHooked ? "yes" : "no");
-    if (!g_isSA) {
-        LStr(l, ", muscle hook: "); LStr(l, g_muscleHooked ? "yes" : "no");
-        LStr(l, ", SA engine hook: "); LStr(l, g_saEngineHooked ? "yes" : "no");
-    }
-    LStr(l, ", reload hook: "); LStr(l, reloadHooked ? "on" : "off");
-    LogWrite(l);
 }
 
 // ---------------------------------------------
@@ -2526,46 +2306,23 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
 
     // Клавиша читается из CPad::NewKeyState игры: там есть только F1..F12, буквы и цифры.
     if (g_reloadKey != 0 && !IsGameKey(g_reloadKey)) {
-        LogLine l; l.n = 0;
-        LStr(l, "ReloadKey "); LHex(l, (unsigned)g_reloadKey);
-        LStr(l, " is not supported (use F1..F12, A..Z, 0..9), using F7");
-        LogWrite(l);
-        g_reloadKey = VK_F7;
-    }
-    {
-        LogLine l; l.n = 0;
-        LStr(l, "ReloadKey: ");
-        if (g_flexible) LHex(l, (unsigned)g_reloadKey); else LStr(l, "off");
-        LogWrite(l);
+        g_reloadKey = VK_F7;                      // другие клавиши не поддерживаются
     }
 
     // Вызовы CPad::UpdatePads в CGame::Process и состояния клавиатуры версий 1.0.
-    const char* game;
-    bool ok;
-    bool reloadHooked;
+    // В неподдерживаемой игре или версии мод ничего не меняет.
     if (g_isSA) {
-        game = "San Andreas 1.0 US";
-        ok = PatchSA();
-        reloadHooked = ok && g_flexible && HookSaReloadKey();
+        if (PatchSA() && g_flexible) {
+            HookSaReloadKey();
+        }
     } else if (isVC) {
-        game = "Vice City 1.0";
-        ok = PatchVC();
-        reloadHooked = ok && g_flexible && SetReloadKeyStates(0x7D15A8, 0x7DDB88) &&
-                       HookReloadKey(0x4A4412, 0x4A4417, 0x4AB6C0);
+        if (PatchVC() && g_flexible && SetReloadKeyStates(0x7D15A8, 0x7DDB88)) {
+            HookReloadKey(0x4A4412, 0x4A4417, 0x4AB6C0);
+        }
     } else if (isIII) {
-        game = "GTA III 1.0";
-        ok = PatchIII();
-        reloadHooked = ok && g_flexible && SetReloadKeyStates(0x6E60D0, 0x6F1E70) &&
-                       HookReloadKey(0x48C850, 0x48C855, 0x492720);
-    } else {
-        LogWarning("unsupported game or version; no game patches applied");
-        return TRUE;
-    }
-    LogPatched(game, ok, reloadHooked);
-    if (!ok) {
-        LogWarning("could not install the engine patch; plugin disabled");
-    } else if (g_flexible && !reloadHooked) {
-        LogWarning("ReloadKey unavailable: could not hook the game update; restart to apply INI changes");
+        if (PatchIII() && g_flexible && SetReloadKeyStates(0x6E60D0, 0x6F1E70)) {
+            HookReloadKey(0x48C850, 0x48C855, 0x492720);
+        }
     }
     return TRUE;
 }
