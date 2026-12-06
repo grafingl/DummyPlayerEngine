@@ -14,7 +14,6 @@ GetTickCount@0
 HeapAlloc@12
 HeapFree@12
 MultiByteToWideChar@24
-OutputDebugStringW@4
 ReadFile@20
 VirtualProtect@16
 VirtualQuery@12
