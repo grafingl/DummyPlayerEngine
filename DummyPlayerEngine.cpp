@@ -48,34 +48,31 @@
 //               начинает работать после перечитывания старой. Клавиша читается из
 //               состояния клавиатуры игры (CKeyboardState).
 //
-// Ini читается целиком за один раз (см. "Файл настроек"). Если при перечитывании файл или
-// секцию прочитать нельзя, настройки остаются прежними. Мод ничего не пишет и не выводит:
-// ни файлов, ни отладочных сообщений.
+// Секция игры читается из ini целиком за один раз (см. "Файл настроек"). Если при
+// перечитывании файл или секцию прочитать нельзя, настройки остаются прежними. Мод ничего
+// не пишет и не выводит: ни файлов, ни отладочных сообщений.
 //
-// Перечитывание на лету:
-//   San Andreas: вызовы ProcessPlayerVehicleEngine всегда идут через обёртку. При смене
-//   режима на ходу она повторяет то, что игра делает при посадке и выходе
+// Все патчи ставятся при запуске и читают настройки во время игры: выключенная функция
+// (или громкость 100) ничего не меняет, а включить её можно прямо в игре по ReloadKey.
+// После CPad::UpdatePads мод проверяет нажатие по NewKeyState и OldKeyState и перечитывает
+// ini в игровом потоке.
+//
+// Смена режима на ходу:
+//   San Andreas: обёртка двигателя повторяет то, что игра делает при посадке и выходе
 //   (JustGotInVehicleAsDriver / JustGotOutOfVehicleAsDriver), см. раздел SA ниже.
-// GTA III и VC:
-//   Если ReloadKey задана, мод ставит "гибкие" патчи, которые читают настройки
-//   во время игры: проверка "машина игрока" всегда идёт через заглушку, а вставки
-//   громкости и приглушения мира ставятся сразу (при 100 они ничего не меняют).
-//   После CPad::UpdatePads мод проверяет нажатие по NewKeyState и OldKeyState
-//   и перечитывает ini в игровом потоке.
-//   Родной звук двигателя игрока играет на отдельном канале (номер в
+//   GTA III и VC: родной звук двигателя игрока играет на отдельном канале (номер в
 //   cAudioManager+3) и хранит своё состояние в статических переменных. Игра
 //   останавливает этот канал, когда игрок выходит из машины
 //   (cAudioManager::ProcessSpecial), и сбрасывает состояние, когда садится
-//   (флаг bPlayerJustEnteredCar). Если Cars или Bikes поменялись на ходу, мод
+//   (флаг bPlayerJustEnteredCar). Если звук машины игрока меняется на ходу, мод
 //   зовёт cSampleManager::StopChannel и ставит bPlayerJustEnteredCar
 //   до того, как опубликует новый режим двигателя.
 //   Без этого старый канал продолжает играть поверх нового звука.
-//   Если ReloadKey=0, мод ставит минимум патчей, как раньше.
 //
 // San Andreas:
 //   Оба вызова ProcessPlayerVehicleEngine из CAEVehicleAudioEntity::ProcessVehicle
-//   (0x501FD6, 0x5021C2) перенаправляются на ProcessDummyVehicleEngine (0x501480) или на
-//   обёртку, которая выбирает функцию по типу и подтипу транспорта (tVehicleParams). Если
+//   (0x501FD6, 0x5021C2) идут через обёртку, которая по типу и подтипу транспорта
+//   (tVehicleParams) вызывает ProcessDummyVehicleEngine (0x501480) или звук игрока. Если
 //   вызов уже перехватил другой мод, обёртка для звука игрока вызывает его перехватчик.
 //   Адреса из gta-reversed, места вызовов сверены по gta_sa.exe 1.0 US.
 //
@@ -84,22 +81,17 @@
 //       if (playerVeh == veh && veh->m_modelIndex != MI_CADDY) {
 //           ProcessPlayersVehicleEngine(params, veh); return;
 //       }
-//   Если включено всё и ExceptionVehicles пуст, условный переход "это гольф-кар?"
-//   (je, 0x5F218A) заменяется на безусловный, и машина игрока всегда идёт по ветке NPC.
-//   Иначе проверка гольф-кара (0x5F2181..0x5F218B) заменяется переходом на заглушку,
-//   которая дополнительно смотрит тип транспорта (cVehicleParams::m_VehicleType) и
-//   номер модели (ExceptionVehicles).
-//   Состояние FPU-стека в обеих ветках одинаковое (проверено по дизассемблеру
-//   gta-vc.exe 1.0). Перед патчем мод сверяет байты вокруг этого места.
+//   Проверка гольф-кара (0x5F2181..0x5F218B) заменяется переходом на заглушку, которая
+//   дополнительно смотрит тип транспорта (cVehicleParams::m_VehicleType) и номер модели
+//   (ExceptionVehicles). Состояние FPU-стека в обеих ветках одинаковое (проверено по
+//   дизассемблеру gta-vc.exe 1.0). Перед патчем мод сверяет байты вокруг этого места.
 //
 // GTA III:
 //   В cAudioManager::ProcessVehicleEngine есть ветка
 //       if (FindPlayerVehicle() == veh) { ProcessPlayersVehicleEngine(params, automobile); return; }
-//   Условный переход "не машина игрока" (jne, 0x56A6BF) заменяется на безусловный.
-//   Если задан ExceptionVehicles (или ReloadKey), вместо этого ставится заглушка,
-//   которая смотрит ещё и номер модели. Мотоциклов в GTA III нет, поэтому учитывается
-//   только Cars.
-//   Перед патчем мод сверяет байты вокруг этого места.
+//   Проверка "машина игрока" (0x56A6B5..0x56A6C0) заменяется переходом на заглушку,
+//   которая смотрит ещё Cars и номер модели. Мотоциклов в GTA III нет, поэтому
+//   учитывается только Cars. Перед патчем мод сверяет байты вокруг этого места.
 //
 // Громкость (GTA III и VC):
 //   В ветке NPC громкость сэмпла двигателя (emittingVol, 80..120 из 127) лежит
@@ -210,9 +202,9 @@ static size_t PatchPart(const PatchWrite& patch, size_t part, uintptr_t* at) {
 // страницу открыл на запись другой мод) не меняет чужую защиту.
 // IsReadable перед VirtualProtect оставлен намеренно: VirtualProtect сняла бы с
 // guard-страницы флаг PAGE_GUARD, а на неё может рассчитывать другой код.
-// Результат - записаны ли байты. Если после записи не удалось вернуть защиту страницы
-// или сбросить кэш инструкций, патч всё равно уже стоит: повторять его нельзя (это сломало
-// бы цепочку вызовов), поэтому на результат это не влияет.
+// Результат - записаны ли байты. Если после записи не удалось вернуть защиту страницы,
+// патч всё равно уже стоит: повторять его нельзя (это сломало бы цепочку вызовов),
+// поэтому на результат это не влияет. Сбрасывать кэш инструкций на x86 не нужно.
 static bool WritePatches(PatchWrite* patches, size_t count) {
     size_t ready = 0; // открытые на запись части: патч i, страница j -> 2 * i + j
     for (; ready < 2 * count; ++ready) {
@@ -243,9 +235,6 @@ static bool WritePatches(PatchWrite* patches, size_t count) {
         if (!len) continue;
         DWORD ignored;
         VirtualProtect((void*)at, len, patch.oldProt[ready % 2], &ignored);
-        if (written) {
-            FlushInstructionCache(GetCurrentProcess(), (void*)at, len);
-        }
     }
     return written;
 }
@@ -359,14 +348,14 @@ static bool HookCall(uintptr_t at, uintptr_t original, uintptr_t hook, uintptr_t
 
 // ---------- Настройки ----------
 
-static bool g_cars  = true;
-static bool g_bikes = true;
-static bool g_quads = true;
-static bool g_isSA  = false;
-
+// Звук NPC для машин, мотоциклов (их читают и заглушки III и VC) и квадроциклов (SA).
 extern "C" {
+    uint8_t  dpe_cars   __asm__("dpe_cars")   = 1;
+    uint8_t  dpe_bikes  __asm__("dpe_bikes")  = 1;
     uint32_t dpe_volume __asm__("dpe_volume") = 100; // проценты
 }
+static bool g_quads = true;
+static bool g_isSA  = false;
 
 // San Andreas считает громкость в децибелах: те же проценты, переведённые в дБ.
 static float g_saVolumeDb = 0.0f; // прибавка к NPC-звуку двигателя игрока
@@ -389,12 +378,12 @@ static float PercentToDb(uint32_t pct) {
 static uint32_t g_worldVolume = 100; // проценты, 0..100
 
 static int  g_reloadKey   = VK_F7; // 0 = перечитывание выключено
-static bool g_flexible    = false; // стоят патчи, которые читают настройки на лету
 static bool g_worldHooked = false; // SA: стоит вставка приглушения звуков мира
 static bool g_mainPatched = false; // III и VC: стоит основной патч (ветка NPC для машины игрока)
 
 // Игровое время (CTimer::m_snTimeInMilliseconds) - для плавного приглушения мира.
 // В паузе оно стоит, а за кадр III и VC прибавляют не больше 60 мс (проверено по exe).
+// Задаётся в PatchSA / PatchVC / PatchIII до того, как ставятся патчи.
 static const int32_t* g_gameTimeMs = nullptr;
 
 static void CheckReloadKey();
@@ -411,9 +400,6 @@ typedef uint8_t*(__cdecl* FindPlayerVehicleFn)();
 
 // Флаги для asm-заглушек (имена без декорирования)
 extern "C" {
-    uint8_t dpe_vc_cars  __asm__("dpe_vc_cars")  = 1;
-    uint8_t dpe_vc_bikes __asm__("dpe_vc_bikes") = 1;
-    uint8_t dpe_iii_cars __asm__("dpe_iii_cars") = 1;
     uint8_t dpe_muscle   __asm__("dpe_muscle")   = 1; // AltMuscleSound=1 (в SA - вместе с IIIVCStyleEngine)
     uint8_t dpe_saengine __asm__("dpe_saengine") = 0; // SAStyleEngine=1 (III и VC)
 }
@@ -442,7 +428,6 @@ static bool IsMuscleModel(uint32_t model) {
 extern "C" {
     uint8_t dpe_exceptions[MODEL_COUNT / 8] __asm__("dpe_exceptions") = {};
 }
-static bool g_haveExceptions = false; // список не пустой
 static bool g_cruiseOnly = false;     // CruiseControlOnly=1 (только SA)
 static bool g_saVcStyle  = false;     // IIIVCStyleEngine=1 (только SA)
 
@@ -527,7 +512,7 @@ static const uint8_t* g_lastVeh     = nullptr;
 static float          g_lastVehPos[3];
 
 static int32_t GameTimeMs() {
-    return g_gameTimeMs ? *g_gameTimeMs : (int32_t)GetTickCount();
+    return *g_gameTimeMs;
 }
 
 // veh = машина игрока сейчас или nullptr; pos = её позиция. Возвращает уровень 0..1.
@@ -551,9 +536,9 @@ static float UpdateDuck(const uint8_t* veh, const float* pos) {
 }
 
 // Свои взрывы не приглушаются. Снаряд танка или ракета Hunter и Hydra взрывается там, куда
-// попал, обычно дальше DUCK_FAR, и источник звука - не машина игрока, а объект взрыва. Раньше
-// такой звук приглушался по расстоянию, как далёкий звук мира, и при малом WorldVolume свой
-// выстрел танка было почти не слышно. Чужие взрывы приглушаются по расстоянию, как раньше.
+// попал, обычно дальше DUCK_FAR, и источник звука - не машина игрока, а объект взрыва: по
+// расстоянию при малом WorldVolume свой выстрел танка было бы почти не слышно. Чужие взрывы
+// приглушаются по расстоянию.
 // Свой взрыв - тот, у которого создатель (CExplosion::m_pCreator, +0x18) - игрок или его
 // машина. Игра записывает его сама (сверено по exe 1.0 всех трёх игр): выстрел танка -
 // FindPlayerPed(), ракеты - тот, кто их выпустил (Hunter и Hydra - сама машина), машина,
@@ -806,31 +791,23 @@ static const uint8_t VC_QUEUE_ORIGINAL[8]  = { 0x53, 0x56, 0x89, 0xCB, 0x55, 0x8
 
 // ---------- Файл настроек ----------
 //
-// Мод читает ini сам, целиком и за один раз (снимок файла), а не отдельными вызовами
-// GetPrivateProfile*:
-//   - все значения берутся из одного состояния файла;
-//   - если файл или секцию игры прочитать нельзя (удалены, файл занят редактором), при
-//     перечитывании настройки остаются прежними, а не сбрасываются на значения по
-//     умолчанию (раньше так мог включиться выключенный мод);
-//   - строка списка моделей не обрезается (раньше - 16384 символа);
-//   - понимает ini в UTF-16 (с BOM), UTF-8 (с BOM и без) и в кодировке Windows (ANSI);
-//   - путь к .asi может быть любой длины (раньше - MAX_PATH, 260 символов).
-// Правила как у GetPrivateProfile*: имена секций и ключей без учёта регистра, строки с ";"
-// в начале - комментарии, при повторе берётся первая секция и первый ключ.
-// Отсутствующая строка получает значение по умолчанию, а неверное значение оставляет
-// прежнее.
+// Секция игры читается из ini целиком, одним вызовом GetPrivateProfileSectionW (снимок
+// секции): все значения берутся из одного состояния файла, а если файла или секции нет
+// (файл удалён, редактор как раз его сохраняет), при перечитывании настройки остаются
+// прежними. Правила как у GetPrivateProfile*: имена ключей без учёта регистра, строки с
+// ";" в начале - комментарии, при повторе берётся первый ключ. Отсутствующая строка
+// получает значение по умолчанию, а неверное значение оставляет прежнее.
 
-static const uint32_t PATH_CHARS = 32768;       // предел длины пути в Windows
-static wchar_t g_iniPath[PATH_CHARS];            // ...\DummyPlayerEngine.ini (как вернула система)
-static wchar_t g_iniOpenPath[PATH_CHARS + 8];    // то же, для длинного пути с \\?\ в начале
+static wchar_t g_iniPath[MAX_PATH];             // ...\DummyPlayerEngine.ini
 static bool    g_iniPathOk = false;
-static bool    g_haveIni = false;                // файл был при запуске: работает перечитывание
 static const wchar_t* g_gameIniSection = nullptr;
 
-// ...\DummyPlayerEngine.asi -> ...\DummyPlayerEngine.ini (имя без расширения -> +".ini")
+// ...\DummyPlayerEngine.asi -> ...\DummyPlayerEngine.ini (имя без расширения -> +".ini").
+// Путь длиннее MAX_PATH не поддерживается (тогда мод работает со значениями по умолчанию):
+// сама игра открывает свои файлы обычными функциями Windows с тем же пределом.
 static bool FindIni(HINSTANCE hinst) {
-    const DWORD len = GetModuleFileNameW(hinst, g_iniPath, PATH_CHARS);
-    if (len == 0 || len >= PATH_CHARS) {
+    const DWORD len = GetModuleFileNameW(hinst, g_iniPath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
         return false;
     }
     uint32_t sep = len;
@@ -838,144 +815,39 @@ static bool FindIni(HINSTANCE hinst) {
     uint32_t dot = len;
     while (dot > sep && g_iniPath[dot - 1] != L'.') --dot;
     const uint32_t stem = dot > sep ? dot - 1 : len;
-    if (stem + 5 > PATH_CHARS) {
+    if (stem + 5 > MAX_PATH) {
         return false;
     }
     g_iniPath[stem] = L'.'; g_iniPath[stem + 1] = L'i'; g_iniPath[stem + 2] = L'n';
     g_iniPath[stem + 3] = L'i'; g_iniPath[stem + 4] = 0;
-    const uint32_t n = stem + 4;
-
-    // Длинный путь открывается только в форме \\?\C:\... или \\?\UNC\сервер\...
-    const bool prefixed = n >= 4 && g_iniPath[0] == L'\\' && g_iniPath[1] == L'\\' &&
-                          (g_iniPath[2] == L'?' || g_iniPath[2] == L'.') && g_iniPath[3] == L'\\';
-    uint32_t k = 0;
-    if (!prefixed && n >= MAX_PATH - 1) {
-        const bool unc = g_iniPath[0] == L'\\' && g_iniPath[1] == L'\\';
-        const wchar_t* pre = unc ? L"\\\\?\\UNC" : L"\\\\?\\";
-        while (*pre) g_iniOpenPath[k++] = *pre++;
-        for (uint32_t i = unc ? 1 : 0; i < n; ++i) {
-            g_iniOpenPath[k++] = g_iniPath[i] == L'/' ? L'\\' : g_iniPath[i];
-        }
-    } else {
-        for (uint32_t i = 0; i < n; ++i) g_iniOpenPath[k++] = g_iniPath[i];
-    }
-    g_iniOpenPath[k] = 0;
     return true;
 }
 
-enum IniRead { INI_OK, INI_MISSING, INI_BUSY, INI_FAILED };
-
-static wchar_t* g_iniText = nullptr;  // текст файла (в куче процесса), пока идёт разбор
+// Секция игры: строки "ключ=значение", разделённые '\n'. 32768 символов хватает на ~5000
+// номеров моделей в списках.
+static const uint32_t INI_SECTION_CHARS = 32768;
+static wchar_t  g_iniText[INI_SECTION_CHARS];
 static uint32_t g_iniLen = 0;
-static const uint32_t INI_MAX_BYTES = 8 * 1024 * 1024;
 
-static void FreeIniText() {
-    if (g_iniText) {
-        HeapFree(GetProcessHeap(), 0, g_iniText);
-        g_iniText = nullptr;
-    }
+// false: файла или секции нет (или файл сейчас пустой: его сохраняет редактор), или секция
+// не поместилась целиком. Тогда g_iniLen = 0, и все ключи берутся по умолчанию.
+static bool ReadIniSection() {
     g_iniLen = 0;
-}
-
-static bool AllocText(uint32_t chars) {
-    g_iniText = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)chars + 1) * sizeof(wchar_t));
-    g_iniLen = 0;
-    return g_iniText != nullptr;
-}
-
-// Байты файла -> текст. BOM UTF-16 LE/BE и UTF-8; без BOM - UTF-16 LE, если второй байт 0,
-// иначе UTF-8, если байты им подходят, иначе кодировка Windows (ANSI).
-static bool DecodeIni(const uint8_t* raw, uint32_t size) {
-    if (size >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF) ||
-                      (raw[0] != 0 && raw[1] == 0))) {
-        const bool bom = raw[0] == 0xFF || raw[0] == 0xFE;
-        const bool be = raw[0] == 0xFE;
-        const uint32_t from = bom ? 2 : 0;
-        const uint32_t count = (size - from) / 2;
-        if (!AllocText(count)) return false;
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint8_t a = raw[from + 2 * i], b = raw[from + 2 * i + 1];
-            g_iniText[i] = (wchar_t)(be ? (a << 8 | b) : (b << 8 | a));
-        }
-        g_iniLen = count;
-        g_iniText[count] = 0;
-        return true;
-    }
-    uint32_t from = 0;
-    if (size >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) from = 3;
-    const int bytes = (int)(size - from);
-    if (bytes == 0) {
-        if (!AllocText(0)) return false;
-        g_iniText[0] = 0;
-        return true;
-    }
-    UINT cp = CP_UTF8;
-    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)(raw + from), bytes, nullptr, 0);
-    if (count <= 0) {
-        cp = CP_ACP;
-        count = MultiByteToWideChar(CP_ACP, 0, (LPCCH)(raw + from), bytes, nullptr, 0);
-    }
-    if (count <= 0 || !AllocText((uint32_t)count)) return false;
-    count = MultiByteToWideChar(cp, 0, (LPCCH)(raw + from), bytes, g_iniText, count);
-    if (count <= 0) {
-        FreeIniText();
+    if (!g_iniPathOk) {
         return false;
     }
-    g_iniLen = (uint32_t)count;
-    g_iniText[count] = 0;
+    const DWORD n = GetPrivateProfileSectionW(g_gameIniSection, g_iniText, INI_SECTION_CHARS, g_iniPath);
+    if (n == 0 || n >= INI_SECTION_CHARS - 2) {
+        return false;
+    }
+    for (DWORD i = 0; i < n; ++i) {
+        if (!g_iniText[i]) g_iniText[i] = L'\n';
+    }
+    g_iniLen = n;
     return true;
 }
 
-// Весь файл за один раз. Если пока он читался, размер или время записи поменялись (его как
-// раз сохраняет редактор), снимок не годится: INI_BUSY.
-static IniRead ReadIniText() {
-    FreeIniText();
-    HANDLE h = CreateFileW(g_iniOpenPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return INI_MISSING;
-        if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) return INI_BUSY;
-        return INI_FAILED;
-    }
-    IniRead result = INI_FAILED;
-    uint8_t* raw = nullptr;
-    LARGE_INTEGER size1, size2;
-    FILETIME time1, time2;
-    if (GetFileSizeEx(h, &size1) && GetFileTime(h, nullptr, nullptr, &time1) && size1.QuadPart <= INI_MAX_BYTES) {
-        const DWORD size = (DWORD)size1.QuadPart;
-        raw = (uint8_t*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size + 4);
-        DWORD got = 0;
-        bool ok = raw != nullptr;
-        bool shrank = false;
-        while (ok && got < size) {
-            DWORD r = 0;
-            if (!ReadFile(h, raw + got, size - got, &r, nullptr)) {
-                ok = false;
-            } else if (r == 0) {
-                ok = false;
-                shrank = true;                     // файл стал короче, пока читался
-            } else {
-                got += r;
-            }
-        }
-        if (shrank) {
-            result = INI_BUSY;
-        } else if (ok && GetFileSizeEx(h, &size2) && GetFileTime(h, nullptr, nullptr, &time2)) {
-            if (size2.QuadPart != size1.QuadPart || time1.dwLowDateTime != time2.dwLowDateTime ||
-                time1.dwHighDateTime != time2.dwHighDateTime) {
-                result = INI_BUSY;
-            } else if (DecodeIni(raw, size)) {
-                result = INI_OK;
-            }
-        }
-    }
-    CloseHandle(h);
-    if (raw) HeapFree(GetProcessHeap(), 0, raw);
-    return result;
-}
-
-static bool IsBlank(wchar_t c) { return c == L' ' || c == L'\t' || c == 0xFEFF; }
+static bool IsBlank(wchar_t c) { return c == L' ' || c == L'\t'; }
 
 static wchar_t Upper(wchar_t c) {
     return (c >= L'a' && c <= L'z') ? (wchar_t)(c - L'a' + L'A') : c;
@@ -990,54 +862,23 @@ static bool SameName(const wchar_t* s, uint32_t n, const wchar_t* name) {
     return i == n && !name[i];
 }
 
-// Следующая строка текста: [*b, *e) без пробелов по краям; pos - начало следующей строки.
-static bool NextLine(uint32_t* pos, uint32_t end, uint32_t* b, uint32_t* e) {
-    if (*pos >= end) return false;
+// Следующая строка секции: [*b, *e) без пробелов по краям; pos - начало следующей строки.
+static bool NextLine(uint32_t* pos, uint32_t* b, uint32_t* e) {
+    if (*pos >= g_iniLen) return false;
     uint32_t p = *pos;
     *b = p;
-    while (p < end && g_iniText[p] != L'\n' && g_iniText[p] != L'\r') ++p;
+    while (p < g_iniLen && g_iniText[p] != L'\n') ++p;
     *e = p;
-    if (p < end && g_iniText[p] == L'\r') ++p;
-    if (p < end && g_iniText[p] == L'\n') ++p;
-    *pos = p;
+    *pos = p + 1;
     while (*b < *e && IsBlank(g_iniText[*b])) ++*b;
     while (*e > *b && IsBlank(g_iniText[*e - 1])) --*e;
     return true;
 }
 
-struct IniSection {
-    bool     found;
-    uint32_t from, to; // строки секции (после заголовка до следующего заголовка)
-};
-
-static IniSection FindSection(const wchar_t* name) {
-    IniSection s = {false, 0, 0};
+// Значение ключа key в секции (без пробелов по краям) или false.
+static bool GetValue(const wchar_t* key, const wchar_t** v, uint32_t* n) {
     uint32_t pos = 0, b, e;
-    while (NextLine(&pos, g_iniLen, &b, &e)) {
-        if (b == e || g_iniText[b] != L'[') continue;
-        if (s.found) {
-            s.to = b;                              // следующая секция
-            return s;
-        }
-        uint32_t close = b + 1;
-        while (close < e && g_iniText[close] != L']') ++close;
-        uint32_t nb = b + 1, ne = close;
-        while (nb < ne && IsBlank(g_iniText[nb])) ++nb;
-        while (ne > nb && IsBlank(g_iniText[ne - 1])) --ne;
-        if (close < e && SameName(g_iniText + nb, ne - nb, name)) {
-            s.found = true;
-            s.from = pos;
-        }
-    }
-    s.to = g_iniLen;
-    return s;
-}
-
-// Значение ключа key в секции (без пробелов по краям и без кавычек вокруг) или false.
-static bool GetValue(const IniSection& sec, const wchar_t* key, const wchar_t** v, uint32_t* n) {
-    if (!sec.found) return false;
-    uint32_t pos = sec.from, b, e;
-    while (NextLine(&pos, sec.to, &b, &e)) {
+    while (NextLine(&pos, &b, &e)) {
         if (b == e || g_iniText[b] == L';') continue;
         uint32_t eq = b;
         while (eq < e && g_iniText[eq] != L'=') ++eq;
@@ -1047,17 +888,15 @@ static bool GetValue(const IniSection& sec, const wchar_t* key, const wchar_t** 
         if (!SameName(g_iniText + b, ke - b, key)) continue;
         uint32_t vb = eq + 1;
         while (vb < e && IsBlank(g_iniText[vb])) ++vb;
-        uint32_t ve = e;
-        if (ve - vb >= 2 && g_iniText[vb] == L'"' && g_iniText[ve - 1] == L'"') { ++vb; --ve; }
         *v = g_iniText + vb;
-        *n = ve - vb;
+        *n = e - vb;
         return true;
     }
     return false;
 }
 
-// Целое в начале значения: "200", "-5", "60%", "200 ; громче" (как GetPrivateProfileInt:
-// после числа может быть что угодно).
+// Целое в начале значения: "200", "-5", "60%", "200 ; громче" (после числа может быть
+// что угодно).
 static bool ParseIntValue(const wchar_t* v, uint32_t n, int32_t* out) {
     uint32_t i = 0;
     bool neg = false;
@@ -1073,25 +912,13 @@ static bool ParseIntValue(const wchar_t* v, uint32_t n, int32_t* out) {
     return true;
 }
 
-// 1/0, а также true/false, yes/no, on/off. Нет строки - def, неверное значение - прежнее.
-__attribute__((noinline)) static void ReadFlag(const IniSection& sec, const wchar_t* key, bool def, bool* value) {
+// 1 или 0. Нет строки - def, неверное значение - прежнее.
+__attribute__((noinline)) static void ReadFlag(const wchar_t* key, bool def, bool* value) {
     const wchar_t* v;
     uint32_t n;
-    if (!GetValue(sec, key, &v, &n)) {
+    if (!GetValue(key, &v, &n)) {
         *value = def;
         return;
-    }
-    uint32_t w = 0;
-    while (w < n && !IsBlank(v[w]) && v[w] != L';') ++w;
-    static const struct { const wchar_t* name; bool on; } words[] = {
-        { L"true", true }, { L"yes", true }, { L"on", true },
-        { L"false", false }, { L"no", false }, { L"off", false },
-    };
-    for (const auto& word : words) {
-        if (SameName(v, w, word.name)) {
-            *value = word.on;
-            return;
-        }
     }
     int32_t x;
     if (ParseIntValue(v, n, &x)) {
@@ -1100,11 +927,10 @@ __attribute__((noinline)) static void ReadFlag(const IniSection& sec, const wcha
 }
 
 // Проценты 0..max. Нет строки - def, неверное значение - прежнее, вне диапазона - к границе.
-__attribute__((noinline)) static void ReadPercent(const IniSection& sec, const wchar_t* key, uint32_t def, uint32_t max,
-                                                  uint32_t* value) {
+__attribute__((noinline)) static void ReadPercent(const wchar_t* key, uint32_t def, uint32_t max, uint32_t* value) {
     const wchar_t* v;
     uint32_t n;
-    if (!GetValue(sec, key, &v, &n)) {
+    if (!GetValue(key, &v, &n)) {
         *value = def;
         return;
     }
@@ -1115,11 +941,10 @@ __attribute__((noinline)) static void ReadPercent(const IniSection& sec, const w
 }
 
 // Список моделей. Нет строки - def.
-__attribute__((noinline)) static void ReadModelList(const IniSection& sec, const wchar_t* key, const wchar_t* def,
-                                                    uint8_t* bits) {
+__attribute__((noinline)) static void ReadModelList(const wchar_t* key, const wchar_t* def, uint8_t* bits) {
     const wchar_t* v;
     uint32_t n;
-    if (!GetValue(sec, key, &v, &n)) {
+    if (!GetValue(key, &v, &n)) {
         v = def;
         n = WLen(def);
     }
@@ -1196,7 +1021,7 @@ static int KeyField(int vk) {
 
 enum KeyParse { KEY_OK, KEY_OFF, KEY_BAD };
 
-// "F7", "f12", "R", "5", "Insert", "PgDn", "Num0", "Space", "0x2D", "45" -> код клавиши
+// "F7", "f12", "R", "5", "Insert", "PageDown", "Num0", "Space", "0x2D", "45" -> код клавиши
 // Windows; "0" - выключено (KEY_OFF). Пустое значение - F7, как без строки. Опечатка,
 // лишние слова после клавиши ("F7 F8") или клавиша, которой нет в CKeyboardState, -
 // KEY_BAD: что тогда делать, решает LoadSettings, молча F7 не подставляется (клавишу
@@ -1232,22 +1057,15 @@ static KeyParse ParseKey(const wchar_t* s, uint32_t len, int* vk) {
         *vk = c0;                                  // коды букв и цифр совпадают с ASCII
         return KEY_OK;
     }
-    // Цифровой блок: Num0..Num9 или NumPad0..NumPad9
-    for (uint32_t prefix = 3; prefix <= 6; prefix += 3) {
-        if (n == prefix + 1 && SameName(s, prefix, prefix == 3 ? L"NUM" : L"NUMPAD") &&
-            s[prefix] >= L'0' && s[prefix] <= L'9') {
-            *vk = VK_NUMPAD0 + (s[prefix] - L'0');
-            return KEY_OK;
-        }
+    // Цифровой блок: Num0..Num9
+    if (n == 4 && SameName(s, 3, L"NUM") && s[3] >= L'0' && s[3] <= L'9') {
+        *vk = VK_NUMPAD0 + (s[3] - L'0');
+        return KEY_OK;
     }
     static const struct { const wchar_t* name; int vk; } names[] = {
-        { L"INSERT", VK_INSERT }, { L"INS", VK_INSERT },
-        { L"DELETE", VK_DELETE }, { L"DEL", VK_DELETE },
-        { L"HOME", VK_HOME }, { L"END", VK_END },
-        { L"PAGEUP", VK_PRIOR }, { L"PGUP", VK_PRIOR },
-        { L"PAGEDOWN", VK_NEXT }, { L"PGDN", VK_NEXT },
-        { L"PAUSE", VK_PAUSE }, { L"SCROLLLOCK", VK_SCROLL },
-        { L"BACKSPACE", VK_BACK }, { L"TAB", VK_TAB }, { L"SPACE", VK_SPACE },
+        { L"INSERT", VK_INSERT }, { L"DELETE", VK_DELETE }, { L"HOME", VK_HOME }, { L"END", VK_END },
+        { L"PAGEUP", VK_PRIOR }, { L"PAGEDOWN", VK_NEXT }, { L"PAUSE", VK_PAUSE },
+        { L"SCROLLLOCK", VK_SCROLL }, { L"BACKSPACE", VK_BACK }, { L"TAB", VK_TAB }, { L"SPACE", VK_SPACE },
     };
     for (const auto& k : names) {
         if (SameName(s, n, k.name)) {
@@ -1326,42 +1144,30 @@ static uint8_t g_newMuscle[MODEL_COUNT / 8];
 // Читает секцию игры и применяет её целиком. При старте вызывается из DllMain, дальше
 // только из игрового потока (по клавише). Возвращает, применены ли новые настройки.
 static bool LoadSettings(bool reloading) {
+    if (!ReadIniSection() && reloading) {
+        return false;                              // файла или секции нет: всё как было
+    }
     Settings s = reloading ? g_set : DEFAULT_SETTINGS;
     int key = reloading ? g_reloadKey : VK_F7;
-    const IniRead r = g_iniPathOk ? ReadIniText() : INI_MISSING;
-    IniSection sec = {false, 0, 0};
-    if (r != INI_OK) {
-        if (reloading) {
-            return false;                          // файл не прочитать: всё как было
-        }
-        g_haveIni = g_iniPathOk && r != INI_MISSING; // файл есть: F7 прочитает его позже
-    } else {
-        g_haveIni = true;
-        sec = FindSection(g_gameIniSection);
-        if (!sec.found && reloading) {
-            FreeIniText();
-            return false;                          // секции нет: всё как было
-        }
-    }
 
-    ReadFlag(sec, L"Enabled", true, &s.enabled);
-    ReadFlag(sec, L"Cars", true, &s.cars);
-    ReadFlag(sec, L"Bikes", true, &s.bikes);
-    ReadFlag(sec, L"Quads", true, &s.quads);
-    ReadFlag(sec, L"CruiseControlOnly", false, &s.cruiseOnly);   // читает только SA
-    ReadFlag(sec, L"IIIVCStyleEngine", false, &s.vcStyle);       // только SA
-    ReadFlag(sec, L"AltMuscleSound", true, &s.muscle);
-    ReadFlag(sec, L"SAStyleEngine", false, &s.saEngine);         // только III и VC
-    ReadPercent(sec, L"Volume", 100, 1000, &s.volume);
-    ReadPercent(sec, L"WorldVolume", 100, 100, &s.world);
-    ReadModelList(sec, L"ExceptionVehicles", L"", g_newExceptions);
-    ReadModelList(sec, L"AltMuscleSoundCars", g_muscleDefaultCars, g_newMuscle);
+    ReadFlag(L"Enabled", true, &s.enabled);
+    ReadFlag(L"Cars", true, &s.cars);
+    ReadFlag(L"Bikes", true, &s.bikes);
+    ReadFlag(L"Quads", true, &s.quads);
+    ReadFlag(L"CruiseControlOnly", false, &s.cruiseOnly);   // читает только SA
+    ReadFlag(L"IIIVCStyleEngine", false, &s.vcStyle);       // только SA
+    ReadFlag(L"AltMuscleSound", true, &s.muscle);
+    ReadFlag(L"SAStyleEngine", false, &s.saEngine);         // только III и VC
+    ReadPercent(L"Volume", 100, 1000, &s.volume);
+    ReadPercent(L"WorldVolume", 100, 100, &s.world);
+    ReadModelList(L"ExceptionVehicles", L"", g_newExceptions);
+    ReadModelList(L"AltMuscleSoundCars", g_muscleDefaultCars, g_newMuscle);
 
     // ReloadKey. При запуске опечатка выключает клавишу; при перечитывании остаётся
     // прежняя рабочая клавиша, а новая начинает работать со следующего нажатия.
     const wchar_t* kv;
     uint32_t kn;
-    if (!GetValue(sec, L"ReloadKey", &kv, &kn)) {
+    if (!GetValue(L"ReloadKey", &kv, &kn)) {
         key = VK_F7;                               // нет строки: F7, как у остальных умолчаний
     } else {
         int vk = 0;
@@ -1374,21 +1180,18 @@ static bool LoadSettings(bool reloading) {
             key = 0;
         }
     }
-    FreeIniText();
 
     // Enabled=0: всё как без мода (звук игрока, громкость 100), но ReloadKey работает,
     // и мод можно включить обратно прямо в игре.
     const bool on = s.enabled;
     const bool cars = on && s.cars, bikes = on && s.bikes, quads = on && s.quads;
     if (!on) ClearBits(g_newExceptions);
-    bool anyException = false;
-    for (uint32_t i = 0; i < MODEL_COUNT / 8; ++i) anyException |= g_newExceptions[i] != 0;
 
     // GTA III и VC: родной звук двигателя игрока останавливается, только если машина игрока
     // действительно переходит между звуком игрока и NPC (а не при любой правке ini).
     if (reloading && !g_isSA && g_mainPatched) {
         const uint8_t* veh = ((FindPlayerVehicleFn)g_findPlayerVehicle)();
-        if (veh && PlayerCarIsNpc(veh, g_cars, g_bikes, dpe_exceptions) !=
+        if (veh && PlayerCarIsNpc(veh, dpe_cars, dpe_bikes, dpe_exceptions) !=
                    PlayerCarIsNpc(veh, cars, bikes, g_newExceptions)) {
             ResetPlayerEngine();
             ResetSaEngine();
@@ -1401,17 +1204,13 @@ static bool LoadSettings(bool reloading) {
     CopyBits(dpe_exceptions, g_newExceptions);
     CopyBits(g_muscleModels, g_newMuscle);
     g_set = s;
-    g_haveExceptions = anyException;
-    g_cars       = cars;
-    g_bikes      = bikes;
+    dpe_cars     = cars ? 1 : 0;
+    dpe_bikes    = bikes ? 1 : 0;
     g_quads      = quads;
     g_cruiseOnly = on && g_isSA && s.cruiseOnly;
     g_saVcStyle  = on && g_isSA && s.vcStyle;
     dpe_volume    = on ? s.volume : 100;
     g_worldVolume = on ? s.world : 100;
-    dpe_vc_cars  = cars ? 1 : 0;
-    dpe_vc_bikes = bikes ? 1 : 0;
-    dpe_iii_cars = cars ? 1 : 0;
     dpe_muscle   = on && s.muscle ? 1 : 0;   // в SA - только вместе с IIIVCStyleEngine
     dpe_saengine = on && s.saEngine ? 1 : 0; // читают только III и VC
     g_saVolumeDb = PercentToDb(dpe_volume);
@@ -1422,12 +1221,6 @@ static bool LoadSettings(bool reloading) {
     }
     g_reloadKey = key;
     return true;
-}
-
-static void LoadConfig(HINSTANCE hinst) {
-    g_iniPathOk = FindIni(hinst);
-    LoadSettings(false);
-    g_flexible = g_haveIni && g_reloadKey != 0;
 }
 
 // Заменяет 6 байт "mov al, [esp+N]; mov ecx, ebx" на "call stub; nop".
@@ -2092,9 +1885,7 @@ static float SaUnderwaterFreq(const void* self) {
 }
 
 // Высота оборотов (у маслкара - петли из записи разгона) одна для всех машин: 0,9 с места
-// и до ~1,6 на высшей передаче. Петля маслкара взята из середины разгона, где мотор уже
-// раскрутился, поэтому с поднятым диапазоном (1,2-1,55) на месте она звучала как на большой
-// скорости (проверено в игре 2 декабря 2026 года).
+// и до ~1,6 на высшей передаче.
 static float __fastcall SaDummyRevFreqHook(void* self, void* /*edx*/, float ratio, float fade) {
     if (self == g_saVcSelf) {
         return g_saVc.revSpeed * SaUnderwaterFreq(self);
@@ -2196,8 +1987,7 @@ struct SaAccelLoop {
     uint32_t       print;              // отпечаток данных записи (PcmPrint)
     uint32_t       loopStart, loopEnd; // байты от начала записи
 };
-// Кэш по записи разгона. Когда он полон, записи вытесняются по кругу (раньше все банки
-// после 32-го делили одну ячейку и при чередовании искали петлю заново каждый кадр).
+// Кэш по записи разгона. Когда он полон, записи вытесняются по кругу.
 static const uint32_t SA_LOOP_CACHE = 256;
 static SaAccelLoop g_saLoops[SA_LOOP_CACHE];
 static uint32_t    g_saLoopCount = 0;
@@ -2257,7 +2047,7 @@ static void SaRestorePatch(uint8_t* slot) {
         return;
     }
     g_saPatch.active = false;
-    if (slot && *(const int16_t*)(slot + 0x10) == g_saPatch.bank && SaPatchOnSlot(slot)) {
+    if (*(const int16_t*)(slot + 0x10) == g_saPatch.bank && SaPatchOnSlot(slot)) {
         *SaSoundOffset(slot, 0) = g_saPatch.origStart;
         *SaSoundOffset(slot, 1) = g_saPatch.origNext;
         *SaSoundLoop(slot, 0)   = g_saPatch.origLoop;
@@ -2409,23 +2199,19 @@ static void __fastcall SaEngineHook(void* self, void* /*edx*/, SaVehicleParams* 
     // CQuadBike наследует базовый тип автомобиля и задаёт подтип QUAD.
     const bool isQuad = vp->SpecificVehicleType == SA_VEHICLE_TYPE_QUAD ||
                         vp->BaseVehicleType == SA_VEHICLE_TYPE_QUAD;
-    bool npc = isQuad ? g_quads : vp->BaseVehicleType == SA_VEHICLE_TYPE_BIKE ? g_bikes : g_cars;
-    if (g_haveExceptions) {
-        const uint8_t* veh = *(uint8_t* const*)((uint8_t*)self + 4); // CAEAudioEntity::m_Entity
-        if (veh && IsExceptionModel(*(const uint16_t*)(veh + 0x22))) {
-            npc = !npc;                     // ExceptionVehicles: наоборот
-        }
+    bool npc = isQuad ? g_quads : vp->BaseVehicleType == SA_VEHICLE_TYPE_BIKE ? dpe_bikes : dpe_cars;
+    const uint8_t* veh = *(uint8_t* const*)((uint8_t*)self + 4); // CAEAudioEntity::m_Entity
+    if (veh && IsExceptionModel(*(const uint16_t*)(veh + 0x22))) {
+        npc = !npc;                         // ExceptionVehicles: наоборот
     }
     if (npc && g_cruiseOnly) {
         npc = SaCruiseActive();             // CruiseControlOnly: звук NPC только на круизе
     }
-    if (g_flexible || g_cruiseOnly) {
-        if (self == g_saLastSelf && npc != g_saLastNpc) {
-            SaSwitchEngine((uint8_t*)self, npc, vp);
-        }
-        g_saLastSelf = self;
-        g_saLastNpc  = npc;
+    if (self == g_saLastSelf && npc != g_saLastNpc) {
+        SaSwitchEngine((uint8_t*)self, npc, vp);  // режим поменялся на ходу
     }
+    g_saLastSelf = self;
+    g_saLastNpc  = npc;
     // IIIVCStyleEngine: только автомобили (CAutomobile, с квадроциклами), не гольф-кар.
     const bool vcStyle = npc && g_saVcStyle && g_saVcHooked &&
                          vp->BaseVehicleType == SA_VEHICLE_TYPE_AUTOMOBILE && vp->Vehicle &&
@@ -2586,60 +2372,41 @@ static bool IsSA10US() {
     return IsReadable(0x82457C, 4) && *(uint32_t*)0x82457C == 0x94BF;
 }
 
-static bool g_saEngineHooked = false;    // вызовы ProcessPlayerVehicleEngine идут через мод
-static bool g_saVolHooked    = false;    // обёртки громкости NPC-двигателя (Volume, IIIVCStyleEngine)
-
 // Каждая функция ставится сама по себе: если её место в коде занято чем-то непонятным,
-// не включается только она, остальные работают. Зависимые части ставятся
-// только поверх тех, от которых они зависят: громкость и IIIVCStyleEngine - поверх
-// обёртки двигателя, IIIVCStyleEngine - вместе со всеми обёртками громкости, маслкары -
-// поверх IIIVCStyleEngine.
+// не включается только она, остальные работают. Зависимые части ставятся только поверх
+// тех, от которых они зависят: громкость - поверх обёртки двигателя, IIIVCStyleEngine -
+// поверх обёрток громкости, маслкары - поверх IIIVCStyleEngine.
 static void PatchSA() {
     g_explosions = { 0xC88950, 0x7C, 16, 0x28 };            // aExplosions
     g_gameTimeMs = (const int32_t*)0xB7CB84;                 // CTimer::m_snTimeInMilliseconds
-    // Volume, ExceptionVehicles, CruiseControlOnly и IIIVCStyleEngine работают через обёртку
-    const bool needWrapper = g_flexible || dpe_volume != 100 || g_haveExceptions || g_cruiseOnly ||
-                             g_saVcStyle;
-    if (needWrapper || g_cars || g_bikes || g_quads) {
-        // Напрямую на ProcessDummyVehicleEngine - только если всё включено и оба вызова
-        // штатные; если один уже перехватил другой мод, через обёртку, которая для
-        // звука игрока вызывает его перехватчик.
-        const bool stock = CallTarget(g_saEngineCalls[0].at) == SA_PLAYER_ENGINE &&
-                           CallTarget(g_saEngineCalls[1].at) == SA_PLAYER_ENGINE;
-        const bool direct = !needWrapper && g_cars && g_bikes && g_quads && stock;
-        const CallGroup g = { g_saEngineCalls, 2, SA_PLAYER_ENGINE,
-                              direct ? SA_DUMMY_ENGINE : (uintptr_t)&SaEngineHook };
-        g_saEngineHooked = HookCalls(&g, 1);
-    }
 
-    // Обёртки громкости нужны для Volume и для смены звуков IIIVCStyleEngine. Списку
-    // исключений и круизу они не нужны.
-    const bool needVolume = g_flexible || dpe_volume != 100 || g_saVcStyle;
-    if (g_saEngineHooked && needVolume) {
+    const CallGroup engine = { g_saEngineCalls, 2, SA_PLAYER_ENGINE, (uintptr_t)&SaEngineHook };
+    bool ok = HookCalls(&engine, 1);
+
+    // Обёртки громкости: Volume и смена звуков IIIVCStyleEngine.
+    if (ok) {
         const CallGroup g[2] = {
             { g_saIdleVolCalls, 5, SA_DUMMY_IDLE_VOL, (uintptr_t)&SaDummyIdleVolHook },
             { g_saRevVolCalls, 5, SA_DUMMY_REV_VOL, (uintptr_t)&SaDummyRevVolHook },
         };
-        g_saVolHooked = HookCalls(g, 2);
+        ok = HookCalls(g, 2);
     }
 
     // IIIVCStyleEngine: высота холостых и оборотов (по 5 вызовов в ProcessDummyStateTransition)
     // и выбор холостые/обороты (2 вызова в ProcessDummyVehicleEngine). Работает только вместе
     // с обёртками громкости: без них переход между звуками был бы как у SA, а не как в VC.
-    if (g_saEngineHooked && (g_flexible || g_saVcStyle)) {
-        if (g_saVolHooked) {
-            const CallGroup g[3] = {
-                { g_saRevFreqCalls, 5, SA_DUMMY_REV_FREQ, (uintptr_t)&SaDummyRevFreqHook },
-                { g_saIdleFreqCalls, 5, SA_DUMMY_IDLE_FREQ, (uintptr_t)&SaDummyIdleFreqHook },
-                { g_saStateCalls, 2, SA_DUMMY_TRANSITION, (uintptr_t)&SaDummyTransitionHook },
-            };
-            g_saVcHooked = HookCalls(g, 3);
-        }
+    if (ok) {
+        const CallGroup g[3] = {
+            { g_saRevFreqCalls, 5, SA_DUMMY_REV_FREQ, (uintptr_t)&SaDummyRevFreqHook },
+            { g_saIdleFreqCalls, 5, SA_DUMMY_IDLE_FREQ, (uintptr_t)&SaDummyIdleFreqHook },
+            { g_saStateCalls, 2, SA_DUMMY_TRANSITION, (uintptr_t)&SaDummyTransitionHook },
+        };
+        g_saVcHooked = HookCalls(g, 3);
     }
 
     // Маслкары (только вместе с IIIVCStyleEngine): 4 вызова StartVehicleEngineSound в
     // ProcessDummyStateTransition, плюс снятие правки банка при выходе из машины.
-    if (g_saVcHooked && (g_flexible || dpe_muscle)) {
+    if (g_saVcHooked) {
         const CallGroup g = { g_saStartSoundCalls, 4, SA_START_ENGINE_SOUND, (uintptr_t)&SaStartEngineSoundHook };
         g_saMuscleHooked = HookCalls(&g, 1);
         if (g_saMuscleHooked) {
@@ -2648,10 +2415,8 @@ static void PatchSA() {
         }
     }
 
-    if (g_flexible || g_worldVolume != 100) {
-        const CallGroup g = { g_saCalcVolumeCall, 1, SA_CALC_VOLUME, (uintptr_t)&SaCalcVolumeHook };
-        g_worldHooked = HookCalls(&g, 1);
-    }
+    const CallGroup world = { g_saCalcVolumeCall, 1, SA_CALC_VOLUME, (uintptr_t)&SaCalcVolumeHook };
+    g_worldHooked = HookCalls(&world, 1);
 }
 
 // ---------- GTA Vice City 1.0 ----------
@@ -2679,7 +2444,6 @@ static const uint8_t VC_ORIGINAL[] = {
     0xE8,                               // call ...
 };
 static const uintptr_t VC_CADDY_CHECK = 0x5F2181; // movsx..je, 11 байт
-static const uintptr_t VC_JE          = 0x5F218A;
 
 // Данные для заглушки (имена без декорирования, чтобы сослаться из asm)
 extern "C" {
@@ -2701,21 +2465,21 @@ __asm__(
     "    jc     4f\n"
     "    cmpl   $5, (%edi)\n"            // params.m_VehicleType == VEHICLE_TYPE_BIKE
     "    je     2f\n"
-    "    cmpb   $0, dpe_vc_cars\n"
+    "    cmpb   $0, dpe_cars\n"
     "    jne    1f\n"
     "    jmp    *dpe_vc_player\n"
     "2:\n"
-    "    cmpb   $0, dpe_vc_bikes\n"
+    "    cmpb   $0, dpe_bikes\n"
     "    jne    1f\n"
     "    jmp    *dpe_vc_player\n"
     "4:\n"                              // исключение: наоборот
     "    cmpl   $5, (%edi)\n"
     "    je     5f\n"
-    "    cmpb   $0, dpe_vc_cars\n"
+    "    cmpb   $0, dpe_cars\n"
     "    je     1f\n"
     "    jmp    *dpe_vc_player\n"
     "5:\n"
-    "    cmpb   $0, dpe_vc_bikes\n"
+    "    cmpb   $0, dpe_bikes\n"
     "    je     1f\n"
     "    jmp    *dpe_vc_player\n"
     "1:\n"
@@ -2812,7 +2576,6 @@ __asm__(
 // записывает свои точки петли. VC: 0x5F297C, III: 0x56AC3D.
 
 struct MuscleGame {
-    uintptr_t findPlayerVehicle;
     uint32_t  paramsVehicle;   // cVehicleParams::m_pVehicle
     uint32_t  paramsIndex;     // cVehicleParams::m_nIndex
     uint32_t  freqReg;         // где частота: номер слова от esp после pushal
@@ -2827,11 +2590,11 @@ struct MuscleGame {
 };
 
 static const MuscleGame VC_MUSCLE = {
-    0x4BC1E0, 0xC, 0x14, 2, 0x6AD1A0, 107, 4, 14, 0x17F,
+    0xC, 0x14, 2, 0x6AD1A0, 107, 4, 14, 0x17F,
     0x983B90 + 0x15C, 0x94B788, 0x7E45D8, 0xA10978,
 };
 static const MuscleGame III_MUSCLE = {
-    0x4A10C0, 0x8, 0x10, 10, 0x606204, 61, 1, 8, 0x159,
+    0x8, 0x10, 10, 0x606204, 61, 1, 8, 0x159,
     0x7341E0 + 0x158, 0x87C7D8, 0x6FAB70, 0x95CC4C,
 };
 
@@ -2974,7 +2737,7 @@ static void MuscleSample(const MuscleGame& g, uint32_t* regs) {
     const uint8_t* params = (const uint8_t*)regs[0];
     uint8_t* am = (uint8_t*)regs[4];
     const uint8_t* veh = *(uint8_t* const*)(params + g.paramsVehicle);
-    if (!veh || veh != ((FindPlayerVehicleFn)g.findPlayerVehicle)()) {
+    if (!veh || veh != ((FindPlayerVehicleFn)g_findPlayerVehicle)()) {
         return;                                   // только машина игрока
     }
     uint32_t sample;
@@ -3187,7 +2950,6 @@ static bool HookIIIMuscle() {
 //   CTimer::ms_fTimeStep * 30 / 50, чтобы переходы занимали то же время при любом FPS.
 
 struct SaEngineGame {
-    uintptr_t findPlayerVehicle;
     uint32_t  paramsVehicle, paramsTransmission, paramsIndex, paramsVelocity; // cVehicleParams
     uintptr_t settings;        // aVehicleSettings, шаг 28: +0 петля оборотов, +4 банк
     uint32_t  settingsCount;
@@ -3199,11 +2961,9 @@ struct SaEngineGame {
     uintptr_t computeVolume;   // cAudioManager::ComputeVolume
     uintptr_t loopStart;       // cSampleManager::GetSampleLoopStartOffset
     uintptr_t loopEnd;         // cSampleManager::GetSampleLoopEndOffset
-    uintptr_t sampleManager;
     const uintptr_t* queue;    // куда вёл вызов в конце ветки NPC: AddSampleToRequestedQueue
-                               // или перехватчик другого мода (см. HookSaEngine)
+                               // или перехватчик другого мода на этом вызове
     uintptr_t timeStep;        // CTimer::ms_fTimeStep (1.0 = 1/50 с)
-    uintptr_t timeMs;          // CTimer::m_snTimeInMilliseconds
     const MuscleGame* muscle;
 };
 
@@ -3214,12 +2974,12 @@ extern "C" {
 }
 
 static const SaEngineGame VC_SA_ENGINE = {
-    0x4BC1E0, 0xC, 0x10, 0x14, 0x18, 0x6AD1A0, 107, 0x11C, { 0x124, 0x110 }, 0xBB, 0x1FD, 90.0f,
-    0x5F7A20, 0x5D6EC0, 0x5D6EA0, 0x983B90, &dpe_vc_queue_fn, 0x975424, 0x974B2C, &VC_MUSCLE,
+    0xC, 0x10, 0x14, 0x18, 0x6AD1A0, 107, 0x11C, { 0x124, 0x110 }, 0xBB, 0x1FD, 90.0f,
+    0x5F7A20, 0x5D6EC0, 0x5D6EA0, &dpe_vc_queue_fn, 0x975424, &VC_MUSCLE,
 };
 static const SaEngineGame III_SA_ENGINE = {
-    0x4A10C0, 0x8, 0xC, 0x10, 0x14, 0x606204, 61, 0x125, { 0x12B, 0x121 }, 0xFFFFFFFF, 0, 120.0f,
-    0x57ABB0, 0x5672C0, 0x5672E0, 0x7341E0, &dpe_iii_queue_fn, 0x8E2CB4, 0x885B48, &III_MUSCLE,
+    0x8, 0xC, 0x10, 0x14, 0x606204, 61, 0x125, { 0x12B, 0x121 }, 0xFFFFFFFF, 0, 120.0f,
+    0x57ABB0, 0x5672C0, 0x5672E0, &dpe_iii_queue_fn, 0x8E2CB4, &III_MUSCLE,
 };
 
 static float SaClamp01(float v) {
@@ -3379,8 +3139,8 @@ static void SaQueueLayer(const SaEngineGame& g, uint8_t* am, const SaLayer& l, u
         *(uint32_t*)(am + 0x38) = loop->loopStart;
         *(uint32_t*)(am + 0x3C) = loop->loopEnd;
     } else {
-        *(int32_t*)(am + 0x38) = ((SampleOffsetFn)g.loopStart)((void*)g.sampleManager, sample);
-        *(int32_t*)(am + 0x3C) = ((SampleOffsetFn)g.loopEnd)((void*)g.sampleManager, sample);
+        *(int32_t*)(am + 0x38) = ((SampleOffsetFn)g.loopStart)((void*)g_sampleManager, sample);
+        *(int32_t*)(am + 0x3C) = ((SampleOffsetFn)g.loopEnd)((void*)g_sampleManager, sample);
     }
     ((QueueSampleFn)*g.queue)(am);
 }
@@ -3392,7 +3152,7 @@ extern "C" {
 static void SaEngineQueue(const SaEngineGame& g, uint8_t* am, const uint8_t* params) {
     dpe_saeng_done = 0;
     const uint8_t* veh = *(uint8_t* const*)(params + g.paramsVehicle);
-    if (!veh || veh != ((FindPlayerVehicleFn)g.findPlayerVehicle)()) {
+    if (!veh || veh != ((FindPlayerVehicleFn)g_findPlayerVehicle)()) {
         return;                                   // машины NPC звучат как в игре
     }
     if (*(const uint16_t*)(veh + 0x5C) == g.caddyModel) {
@@ -3423,7 +3183,7 @@ static void SaEngineQueue(const SaEngineGame& g, uint8_t* am, const uint8_t* par
     // Игра сама ограничивает шаг времени кадра 3,0 (60 мс игрового времени, проверено по
     // CTimer::Update в exe 1.0), поэтому 500 мс без этого вызова - это перерыв, а не один
     // долгий кадр, а ограничение ts тем же 3,0 ничего не замедляет относительно игры.
-    const int32_t now = *(const int32_t*)g.timeMs;
+    const int32_t now = GameTimeMs();
     if (g_saEngine.veh != veh || now - g_saEngine.lastMs > 500 || now < g_saEngine.lastMs) {
         g_saEngine.veh = veh;
         g_saEngine.state = SAE_OFF;
@@ -3460,7 +3220,8 @@ extern "C" __attribute__((fastcall)) void IIISaEngine(uint32_t* regs) {
 
 // Вместо "call AddSampleToRequestedQueue" (ecx = ebx = cAudioManager, edi = cVehicleParams*,
 // FPU-стек пуст). Если петли уже в очереди - назад, иначе переход на оригинал с тем же
-// адресом возврата.
+// адресом возврата. Если этот вызов уже перехватил другой мод, заглушка и SaQueueLayer
+// зовут его перехватчик (dpe_vc_queue_fn / dpe_iii_queue_fn, их пишет HookCall).
 extern "C" void VcSaEngineStub()  __asm__("dpe_vc_saeng_stub");
 extern "C" void IIISaEngineStub() __asm__("dpe_iii_saeng_stub");
 __asm__(
@@ -3493,13 +3254,6 @@ __asm__(
     "    jmp    *dpe_iii_queue_fn\n"
 );
 
-// Вызов на месте "call queue" (5 байт) заменяется вызовом заглушки. Если этот вызов уже
-// перехватил другой мод, заглушка и SaQueueLayer зовут его перехватчик (*next).
-static bool HookSaEngine(uintptr_t at, uintptr_t queue, void* stub, uintptr_t* next) {
-    return HookCall(at, queue, (uintptr_t)stub, next);
-}
-
-
 static bool IsVC10() {
     static const uint8_t entry[4] = { 0x55, 0x89, 0xE5, 0x53 };
     return BytesEqual(0x667BF0, entry, sizeof(entry));
@@ -3521,30 +3275,15 @@ static void PatchVC() {
     g_audioEntityCount = 250;
     g_explosions       = { 0x780C88, 0x38, 48, 0x24 }; // gaExplosion
 
-    const bool simple = !g_flexible && g_cars && g_bikes && !g_haveExceptions;
-    if ((simple || g_flexible || g_cars || g_bikes || g_haveExceptions) &&
-        BytesEqual(VC_SITE, VC_ORIGINAL, sizeof(VC_ORIGINAL))) {
-        if (simple) {
-            static const uint8_t jmpShort[1] = { 0xEB }; // je -> jmp
-            g_mainPatched = WriteBytes(VC_JE, jmpShort, sizeof(jmpShort));
-        } else {
-            g_mainPatched = WriteJmp(VC_CADDY_CHECK, (uintptr_t)&VcTypeStub, 11);
-        }
+    if (BytesEqual(VC_SITE, VC_ORIGINAL, sizeof(VC_ORIGINAL))) {
+        g_mainPatched = WriteJmp(VC_CADDY_CHECK, (uintptr_t)&VcTypeStub, 11);
     }
-    if (g_flexible || (dpe_volume != 100 && (g_cars || g_bikes || g_haveExceptions))) {
-        if (BytesEqual(VC_VOL_SITE, VC_VOL_ORIGINAL, sizeof(VC_VOL_ORIGINAL))) {
-            WriteVolumeCall(VC_VOL_CALL, (void*)&VcVolStub);
-        }
+    if (BytesEqual(VC_VOL_SITE, VC_VOL_ORIGINAL, sizeof(VC_VOL_ORIGINAL))) {
+        WriteVolumeCall(VC_VOL_CALL, (void*)&VcVolStub);
     }
-    if (g_flexible || (dpe_muscle && (g_cars || g_haveExceptions))) {
-        HookVcMuscle();
-    }
-    if (g_flexible || (dpe_saengine && (g_cars || g_bikes || g_haveExceptions))) {
-        HookSaEngine(0x5F29A2, 0x5F7560, (void*)&VcSaEngineStub, &dpe_vc_queue_fn);
-    }
-    if (g_flexible || g_worldVolume != 100) {
-        HookQueue(0x5F7560, VC_QUEUE_ORIGINAL, sizeof(VC_QUEUE_ORIGINAL), (void*)&VcQueueStub);
-    }
+    HookVcMuscle();
+    HookCall(0x5F29A2, 0x5F7560, (uintptr_t)&VcSaEngineStub, &dpe_vc_queue_fn);
+    HookQueue(0x5F7560, VC_QUEUE_ORIGINAL, sizeof(VC_QUEUE_ORIGINAL), (void*)&VcQueueStub);
 }
 
 // ---------- GTA III 1.0 ----------
@@ -3571,10 +3310,9 @@ static const uint8_t III_ORIGINAL[] = {
     0xE8,                               // call ... (адрес не сверяется: этот вызов мод не
                                         // меняет, и его может перехватить другой мод)
 };
-static const uintptr_t III_JNE = 0x56A6BF;
 
-// Гибкий вариант: "cmp eax, ebp; fldz x4; jne npc" (0x56A6B5..0x56A6C0, 12 байт)
-// заменяется на "jmp dpe_iii_stub" + 7 nop. Заглушка делает то же самое, но машину
+// "cmp eax, ebp; fldz x4; jne npc" (0x56A6B5..0x56A6C0, 12 байт) заменяется на
+// "jmp dpe_iii_stub" + 7 nop. Заглушка делает то же самое, но машину
 // игрока отправляет в ветку NPC, только если включено Cars (для моделей из
 // ExceptionVehicles наоборот). Регистры она сохраняет, fldz флаги не меняет,
 // ветка NPC (0x56A6D3) флаги не читает, внутрь заменённых байт никто не прыгает
@@ -3595,7 +3333,7 @@ __asm__(
     "    cmpl   %ebp, %eax\n"            // FindPlayerVehicle() == veh ?
     "    jne    1f\n"                    // не машина игрока -> NPC
     "    pushl  %eax\n"
-    "    movzbl dpe_iii_cars, %eax\n"   // 1 = NPC
+    "    movzbl dpe_cars, %eax\n"       // 1 = NPC
     "    pushl  %ecx\n"
     "    movzwl 0x5c(%ebp), %ecx\n"     // m_modelIndex, 0..65535: вся карта dpe_exceptions
     "    btl    %ecx, dpe_exceptions\n" // модель в ExceptionVehicles?
@@ -3667,29 +3405,15 @@ static void PatchIII() {
     g_audioEntityCount  = 200;
     g_explosions        = { 0x64E208, 0x3C, 48, 0x24 }; // gaExplosion
 
-    if ((g_flexible || g_haveExceptions || g_cars) &&
-        BytesEqual(III_SITE, III_ORIGINAL, sizeof(III_ORIGINAL))) {
-        if (g_flexible || g_haveExceptions) {
-            g_mainPatched = WriteJmp(III_SITE, (uintptr_t)&IIIBranchStub, 12);
-        } else {
-            static const uint8_t jmpShort[1] = { 0xEB }; // jne -> jmp
-            g_mainPatched = WriteBytes(III_JNE, jmpShort, sizeof(jmpShort));
-        }
+    if (BytesEqual(III_SITE, III_ORIGINAL, sizeof(III_ORIGINAL))) {
+        g_mainPatched = WriteJmp(III_SITE, (uintptr_t)&IIIBranchStub, 12);
     }
-    if (g_flexible || ((g_cars || g_haveExceptions) && dpe_volume != 100)) {
-        if (BytesEqual(III_VOL_SITE, III_VOL_ORIGINAL, sizeof(III_VOL_ORIGINAL))) {
-            WriteVolumeCall(III_VOL_CALL, (void*)&IIIVolStub);
-        }
+    if (BytesEqual(III_VOL_SITE, III_VOL_ORIGINAL, sizeof(III_VOL_ORIGINAL))) {
+        WriteVolumeCall(III_VOL_CALL, (void*)&IIIVolStub);
     }
-    if (g_flexible || (dpe_muscle && (g_cars || g_haveExceptions))) {
-        HookIIIMuscle();
-    }
-    if (g_flexible || (dpe_saengine && (g_cars || g_haveExceptions))) {
-        HookSaEngine(0x56AC63, 0x57B070, (void*)&IIISaEngineStub, &dpe_iii_queue_fn);
-    }
-    if (g_flexible || g_worldVolume != 100) {
-        HookQueue(0x57B070, III_QUEUE_ORIGINAL, sizeof(III_QUEUE_ORIGINAL), (void*)&IIIQueueStub);
-    }
+    HookIIIMuscle();
+    HookCall(0x56AC63, 0x57B070, (uintptr_t)&IIISaEngineStub, &dpe_iii_queue_fn);
+    HookQueue(0x57B070, III_QUEUE_ORIGINAL, sizeof(III_QUEUE_ORIGINAL), (void*)&IIIQueueStub);
 }
 
 // ---------------------------------------------
@@ -3760,7 +3484,6 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason != DLL_PROCESS_ATTACH) {
         return TRUE;
     }
-    DisableThreadLibraryCalls(hinst);
     g_isSA = IsSA10US();
     const bool isVC = !g_isSA && IsVC10();
     const bool isIII = !g_isSA && !isVC && IsIII10();
@@ -3770,19 +3493,20 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (g_isSA)     { g_gameIniSection = L"SA";  g_muscleDefaultCars = MUSCLE_CARS_SA; }
     else if (isVC)  { g_gameIniSection = L"VC";  g_muscleDefaultCars = MUSCLE_CARS_VC; }
     else            { g_gameIniSection = L"III"; g_muscleDefaultCars = MUSCLE_CARS_III; }
-    LoadConfig(hinst);
+    g_iniPathOk = FindIni(hinst);
+    LoadSettings(false);
 
     // Каждая часть ставится сама по себе: отказ одной не выключает остальные (WorldVolume
     // и ReloadKey работают, даже если место основного патча занял другой мод).
     if (g_isSA) {
         PatchSA();
-        if (g_flexible) HookReloadKey(0xB73190, 0xB72F20, 0x53BEE6, 0x541DD0);
+        HookReloadKey(0xB73190, 0xB72F20, 0x53BEE6, 0x541DD0);
     } else if (isVC) {
         PatchVC();
-        if (g_flexible) HookReloadKey(0x7D15A8, 0x7DDB88, 0x4A4412, 0x4AB6C0);
+        HookReloadKey(0x7D15A8, 0x7DDB88, 0x4A4412, 0x4AB6C0);
     } else {
         PatchIII();
-        if (g_flexible) HookReloadKey(0x6E60D0, 0x6F1E70, 0x48C850, 0x492720);
+        HookReloadKey(0x6E60D0, 0x6F1E70, 0x48C850, 0x492720);
     }
     return TRUE;
 }
